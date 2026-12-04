@@ -24,6 +24,9 @@ all = [
 [project.scripts]
 orch = "orch.cli:main"
 
+[tool.setuptools.packages.find]
+include = ["orch*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
