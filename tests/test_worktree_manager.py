@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from orch.config import MergeGateConfig
+from orch.storage import BlackboardStore
 from orch.worktree_manager import WorktreeManager
 
 
@@ -108,4 +109,50 @@ def test_merge_gate_blocks_failure_then_can_pass(tmp_path: Path) -> None:
     passed, detail = asyncio.run(manager.run_quality_checks(slot.branch))
     assert passed
     assert "git diff --check: passed" in detail
+
+
+def test_cleanup_only_removes_clean_merged_unlocked_worktrees(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    make_repo(repo)
+    manager = WorktreeManager(repo)
+    slot = provision(manager)
+    (slot.path / "src" / "module.py").write_text("VALUE = 2\n", encoding="utf-8")
+    asyncio.run(manager.commit_agent_changes(slot, "agent change", "openrouter", "model-a", "model-a", "task-a"))
+
+    preview = asyncio.run(manager.cleanup_worktrees())
+    assert preview == ["KEEP worker-a: ai/worker-a has unmerged commits"]
+    assert slot.path.exists()
+
+    git(repo, "merge", "--no-ff", "ai/worker-a", "-m", "merge worker")
+    store = BlackboardStore(repo / ".orch" / "state.db")
+    assert store.acquire_lock("worktree:worker-a", "session-worker-a", "turn")[0]
+    locked = asyncio.run(manager.cleanup_worktrees(store=store))
+    assert "lease" in locked[0]
+    assert slot.path.exists()
+    store.release_lock("worktree:worker-a", "session-worker-a")
+
+    preview = asyncio.run(manager.cleanup_worktrees())
+    assert preview[0].startswith("READY worker-a:")
+    removed = asyncio.run(manager.cleanup_worktrees(apply=True))
+    assert removed == ["REMOVED worker-a: worktree and merged branch"]
+    assert not slot.path.exists()
+    assert not (repo / ".git" / "refs" / "heads" / "ai" / "worker-a").exists()
+
+
+def test_cleanup_preserves_modified_runtime_config(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    make_repo(repo)
+    manager = WorktreeManager(repo)
+    slot = provision(manager)
+    (slot.path / "src" / "module.py").write_text("VALUE = 2\n", encoding="utf-8")
+    asyncio.run(manager.commit_agent_changes(slot, "agent change", "openrouter", "model-a", "model-a", "task-a"))
+    git(repo, "merge", "--no-ff", "ai/worker-a", "-m", "merge worker")
+    config_path = slot.path / ".mcp.json"
+    config_path.write_text('{"mcpServers":{"blackboard":{"type":"http","url":"http://127.0.0.1:1/custom"}}}', encoding="utf-8")
+
+    result = asyncio.run(manager.cleanup_worktrees(apply=True))
+
+    assert "was modified; preserving it" in result[0]
+    assert slot.path.exists()
+    assert "/custom" in config_path.read_text(encoding="utf-8")
 

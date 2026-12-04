@@ -46,6 +46,35 @@ def test_gemini_auto_mode_uses_docker_sandbox_when_available(monkeypatch, tmp_pa
     assert "ANTHROPIC_API_KEY" not in env
 
 
+def test_disabled_gemini_sandbox_does_not_probe_docker(monkeypatch, tmp_path: Path) -> None:
+    captured: dict[str, object] = {}
+
+    class Process:
+        returncode = 0
+
+        async def communicate(self):
+            return b'{"result":"done"}\n', b""
+
+    async def spawn(*args, **kwargs):
+        captured["args"] = args
+        return Process()
+
+    def which(name: str) -> str | None:
+        assert name == "gemini"
+        return "/usr/bin/gemini"
+
+    monkeypatch.setattr(drivers_module.shutil, "which", which)
+    monkeypatch.setattr(drivers_module.asyncio, "create_subprocess_exec", spawn)
+    result = asyncio.run(
+        make_driver("disabled")._run_cli_headless(
+            "agent-a", "gemini", "cli_login", "gemini-test", "task", tmp_path, False
+        )
+    )
+
+    assert result.success
+    assert "--sandbox" not in captured["args"]
+
+
 def test_required_gemini_sandbox_fails_closed_without_docker(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr(drivers_module.shutil, "which", lambda _name: None)
     result = asyncio.run(
@@ -56,6 +85,24 @@ def test_required_gemini_sandbox_fails_closed_without_docker(monkeypatch, tmp_pa
 
     assert not result.success
     assert "sandbox is required" in result.output_text
+
+
+def test_required_gemini_sandbox_fails_closed_when_daemon_is_stopped(monkeypatch) -> None:
+    class Process:
+        returncode = 1
+
+        async def communicate(self):
+            return b"", b"Cannot connect to the Docker daemon"
+
+    async def spawn(*args, **kwargs):
+        return Process()
+
+    monkeypatch.setattr(drivers_module.shutil, "which", lambda _name: "/usr/bin/docker")
+    monkeypatch.setattr(drivers_module.asyncio, "create_subprocess_exec", spawn)
+    available, reason = asyncio.run(make_driver("required")._docker_sandbox_available())
+
+    assert not available
+    assert "Cannot connect" in reason
 
 
 def test_config_can_pin_all_agents_to_one_provider(monkeypatch, tmp_path: Path) -> None:

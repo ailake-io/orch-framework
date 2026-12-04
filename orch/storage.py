@@ -224,6 +224,17 @@ class BlackboardStore:
             conn.execute("DELETE FROM file_locks WHERE file_path = ? AND agent_id = ?", (file_path, agent_id))
         self._notify({"event_type": "lock_released", "agent_id": agent_id, "file_path": file_path})
 
+    def renew_lock(self, file_path: str, agent_id: str, ttl_seconds: int = 120) -> bool:
+        """Extend an unexpired lease only when it is still owned by this process."""
+        now = time.time()
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE file_locks SET lease_expires_at = ? "
+                "WHERE file_path = ? AND agent_id = ? AND lease_expires_at > ?",
+                (now + ttl_seconds, file_path, agent_id, now),
+            )
+        return cur.rowcount == 1
+
     def list_active_locks(self) -> list[dict[str, Any]]:
         now = time.time()
         with self._connect() as conn:

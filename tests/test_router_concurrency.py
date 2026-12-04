@@ -66,3 +66,26 @@ def test_agent_runs_are_serialized_and_duplicate_turn_is_rejected(tmp_path: Path
 
     asyncio.run(scenario())
 
+
+def test_worktree_lease_rejects_a_second_engine_instance(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        first = make_engine(tmp_path)
+        second = make_engine(tmp_path)
+        node = first.agents["alpha"]
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def held_turn(*args, **kwargs):
+            entered.set()
+            await release.wait()
+
+        first._run_agent_turn_impl = held_turn
+        running = asyncio.create_task(first.run_agent_turn(node))
+        await entered.wait()
+        rejected = await second.run_agent_turn(second.agents["alpha"])
+        assert rejected and "another orch process" in rejected
+        release.set()
+        assert await running is None
+
+    asyncio.run(scenario())
+

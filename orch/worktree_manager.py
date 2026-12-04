@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
 from orch.config import MergeGateConfig
 from orch.security import ShellFirewall, sanitized_process_environment
+from orch.storage import BlackboardStore
 
 
 @dataclass
@@ -126,8 +129,8 @@ class WorktreeManager:
         if code != 0:
             raise RuntimeError(f"Unable to provision worktree '{wt_path}': {err or out}")
 
-        self._install_trailer_hook(resolved_wt_path, agent_id, provider, requested_model, routed_model, task_id)
         self._inject_mcp_configs(resolved_wt_path, mcp_url)
+        self._install_trailer_hook(resolved_wt_path, agent_id, provider, requested_model, routed_model, task_id)
 
         slot = WorktreeSlot(slot_id=agent_id, path=resolved_wt_path, branch=branch_name, assigned_agent=agent_id)
         self.slots.append(slot)
@@ -146,7 +149,7 @@ class WorktreeManager:
 
         code, untracked, err = await self._git(
             "ls-files", "--others", "--exclude-standard", "-z", "--", ".",
-            ":!.mcp.json", ":!.gemini", ":!.codex", ":!.orch_agent_meta.json",
+            ":!.mcp.json", ":!.gemini/settings.json", ":!.codex/config.toml", ":!.orch_agent_meta.json",
             cwd=worktree,
         )
         if code != 0:
@@ -155,6 +158,159 @@ class WorktreeManager:
             first_path = untracked.split("\0", 1)[0]
             return True, f"untracked file {first_path!r}"
         return False, ""
+
+    async def cleanup_worktrees(
+        self,
+        *,
+        apply: bool = False,
+        active_lock_paths: set[str] | None = None,
+        store: BlackboardStore | None = None,
+    ) -> list[str]:
+        """List or remove clean, merged worktrees under the managed pool."""
+        base_branch = await self.ensure_repo_initialized()
+        active_lock_paths = active_lock_paths or set()
+        if not self.base_dir.exists():
+            return ["No managed worktrees found."]
+
+        results: list[str] = []
+        for path in sorted(self.base_dir.iterdir()):
+            if not path.is_dir() or path.is_symlink():
+                continue
+            agent_id = path.name
+            branch = f"ai/{agent_id}"
+            resolved = path.resolve()
+            try:
+                resolved.relative_to(self.base_dir.resolve())
+            except ValueError:
+                results.append(f"KEEP {agent_id}: worktree path escapes managed directory")
+                continue
+            lock_owner = f"clean:{uuid.uuid4().hex}"
+            if store is not None:
+                acquired, lock_message = store.acquire_lock(
+                    f"worktree:{agent_id}", lock_owner, "worktree_cleanup", ttl_seconds=120
+                )
+                if not acquired:
+                    results.append(f"KEEP {agent_id}: an orch process holds its worktree lease ({lock_message})")
+                    continue
+            elif f"worktree:{agent_id}" in active_lock_paths:
+                results.append(f"KEEP {agent_id}: an orch process holds its worktree lease")
+                continue
+            try:
+                results.append(await self._cleanup_one_worktree(
+                    agent_id=agent_id,
+                    branch=branch,
+                    worktree=resolved,
+                    base_branch=base_branch,
+                    apply=apply,
+                ))
+            finally:
+                if store is not None:
+                    store.release_lock(f"worktree:{agent_id}", lock_owner)
+        return results or ["No managed worktrees found."]
+
+    async def _cleanup_one_worktree(
+        self, *, agent_id: str, branch: str, worktree: Path, base_branch: str, apply: bool
+    ) -> str:
+        branch_code, _, branch_err = await self._git(
+            "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"
+        )
+        if branch_code != 0:
+            return f"KEEP {agent_id}: expected branch {branch} is missing" + (f" ({branch_err.strip()})" if branch_err.strip() else "")
+        checked_code, checked_branch, checked_err = await self._git("branch", "--show-current", cwd=worktree)
+        if checked_code != 0 or checked_branch.strip() != branch:
+            return f"KEEP {agent_id}: worktree is not on {branch} ({checked_err.strip() or checked_branch.strip()})"
+        dirty, dirty_reason = await self._worktree_has_user_changes(worktree)
+        if dirty:
+            return f"KEEP {agent_id}: uncommitted work ({dirty_reason})"
+        ancestor_code, _, ancestor_err = await self._git("merge-base", "--is-ancestor", branch, base_branch)
+        if ancestor_code == 1:
+            return f"KEEP {agent_id}: {branch} has unmerged commits"
+        if ancestor_code != 0:
+            return f"KEEP {agent_id}: cannot verify merge status ({ancestor_err.strip()})"
+        if not apply:
+            return f"READY {agent_id}: clean, merged worktree and branch can be removed"
+        generated_ok, generated_reason = await self._remove_generated_runtime_files(worktree, agent_id)
+        if not generated_ok:
+            return f"KEEP {agent_id}: {generated_reason}"
+        code, out, err = await self._git("worktree", "remove", str(worktree))
+        if code != 0:
+            return f"KEEP {agent_id}: worktree removal failed ({err.strip() or out.strip()})"
+        code, out, err = await self._git("branch", "-d", branch)
+        if code != 0:
+            return f"REMOVED {agent_id} worktree; branch removal failed ({err.strip() or out.strip()})"
+        return f"REMOVED {agent_id}: worktree and merged branch"
+
+    async def _remove_generated_runtime_files(self, worktree: Path, agent_id: str) -> tuple[bool, str]:
+        """Remove only recognizable, untracked orch-injected files before git worktree remove."""
+        meta_path = worktree / ".orch_agent_meta.json"
+        try:
+            metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return False, "agent metadata is missing or changed; preserving runtime files"
+        if not (
+            isinstance(metadata, dict)
+            and metadata.get("Agent-ID") == agent_id
+            and {"Model-Provider", "Requested-Model", "Routed-Model", "Task-ID"}.issubset(metadata)
+            and isinstance(metadata.get("Runtime-File-SHA256"), dict)
+        ):
+            return False, "agent metadata is not a recognized orch file; preserving runtime files"
+        expected = {
+            ".mcp.json": lambda value: isinstance(value, dict)
+            and isinstance(value.get("mcpServers"), dict)
+            and set(value["mcpServers"]) == {"blackboard"}
+            and isinstance(value["mcpServers"]["blackboard"], dict)
+            and value["mcpServers"]["blackboard"].get("type") == "http"
+            and isinstance(value["mcpServers"]["blackboard"].get("url"), str),
+            ".gemini/settings.json": lambda value: isinstance(value, dict)
+            and isinstance(value.get("mcpServers"), dict)
+            and set(value["mcpServers"]) == {"blackboard"}
+            and isinstance(value["mcpServers"]["blackboard"], dict)
+            and isinstance(value["mcpServers"]["blackboard"].get("httpUrl"), str),
+        }
+        to_remove: list[Path] = [meta_path]
+        for relative, validate in expected.items():
+            path = worktree / relative
+            if not path.exists():
+                continue
+            if path.is_symlink() or not path.is_file():
+                return False, f"runtime file {relative} is not a regular file"
+            tracked_code, _, tracked_err = await self._git("ls-files", "--error-unmatch", relative, cwd=worktree)
+            if tracked_code == 0:
+                continue
+            if tracked_code != 1:
+                return False, f"cannot inspect runtime file {relative}: {tracked_err.strip()}"
+            try:
+                raw = path.read_text(encoding="utf-8")
+                value = json.loads(raw)
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                return False, f"runtime file {relative} was changed; preserving it"
+            if not validate(value):
+                return False, f"runtime file {relative} was changed; preserving it"
+            expected_hash = metadata["Runtime-File-SHA256"].get(relative)
+            if expected_hash != hashlib.sha256(path.read_bytes()).hexdigest():
+                return False, f"runtime file {relative} was modified; preserving it"
+            to_remove.append(path)
+        codex_file = worktree / ".codex" / "config.toml"
+        if codex_file.exists():
+            if codex_file.is_symlink() or not codex_file.is_file():
+                return False, "runtime file .codex/config.toml is not a regular file"
+            tracked_code, _, tracked_err = await self._git("ls-files", "--error-unmatch", ".codex/config.toml", cwd=worktree)
+            if tracked_code not in (0, 1):
+                return False, f"cannot inspect runtime file .codex/config.toml: {tracked_err.strip()}"
+            if tracked_code == 1:
+                try:
+                    content = codex_file.read_text(encoding="utf-8")
+                except (OSError, UnicodeError):
+                    return False, "runtime file .codex/config.toml was changed; preserving it"
+                if not re.fullmatch(r'\[mcp_servers\.blackboard\]\s*url = "[^"\n]+"\s*', content):
+                    return False, "runtime file .codex/config.toml was changed; preserving it"
+                expected_hash = metadata["Runtime-File-SHA256"].get(".codex/config.toml")
+                if expected_hash != hashlib.sha256(codex_file.read_bytes()).hexdigest():
+                    return False, "runtime file .codex/config.toml was modified; preserving it"
+                to_remove.append(codex_file)
+        for path in to_remove:
+            path.unlink()
+        return True, ""
 
     def _install_trailer_hook(
         self,
@@ -171,6 +327,10 @@ class WorktreeManager:
             "Requested-Model": requested_model,
             "Routed-Model": routed_model,
             "Task-ID": task_id,
+            "Runtime-File-SHA256": {
+                relative: hashlib.sha256((wt_path / relative).read_bytes()).hexdigest()
+                for relative in (".mcp.json", ".gemini/settings.json", ".codex/config.toml")
+            },
         }
         (wt_path / ".orch_agent_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
@@ -213,7 +373,7 @@ class WorktreeManager:
     ) -> str:
         env = self.agent_git_env(slot.assigned_agent or slot.slot_id, provider, routed_model)
         code, _, err = await self._git(
-            "add", "-A", "--", ".", ":!.mcp.json", ":!.gemini", ":!.codex", ":!.orch_agent_meta.json",
+            "add", "-A", "--", ".", ":!.mcp.json", ":!.gemini/settings.json", ":!.codex/config.toml", ":!.orch_agent_meta.json",
             cwd=slot.path, env=env,
         )
         if code != 0:
