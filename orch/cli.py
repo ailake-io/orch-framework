@@ -8,6 +8,7 @@ from pathlib import Path
 import yaml
 
 from orch.config import build_default_config, detect_environment, load_config
+from orch.coordination import coordination_store, repository_namespace
 from orch.history import HistoryReporter
 from orch.router import OrchestratorEngine
 from orch.storage import BlackboardStore
@@ -103,7 +104,8 @@ def cmd_history(repo_root: Path, by_model: bool, export_fmt: str | None) -> None
 
 def cmd_clean(repo_root: Path, apply: bool) -> None:
     cfg = load_config(repo_root)
-    store = BlackboardStore(repo_root / cfg.deployment.db_path)
+    store = coordination_store()
+    namespace = repository_namespace(repo_root)
     manager = WorktreeManager(
         repo_root,
         pool_size=cfg.deployment.worktree_pool_size,
@@ -111,7 +113,7 @@ def cmd_clean(repo_root: Path, apply: bool) -> None:
         require_merge_gate=cfg.security.require_merge_gate,
         blocked_commands=cfg.security.blocked_commands,
     )
-    results = asyncio.run(manager.cleanup_worktrees(apply=apply, store=store))
+    results = asyncio.run(manager.cleanup_worktrees(apply=apply, store=store, lock_namespace=namespace))
     for result in results:
         print(result)
 

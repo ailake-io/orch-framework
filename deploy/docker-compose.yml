@@ -14,4 +14,5 @@ services:
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - GOOGLE_API_KEY=${GOOGLE_API_KEY:-}
+      - ORCH_COORDINATION_DB=/workspace/.orch/coordination.db
     command: ["run", "--headless", "${ORCH_PROMPT:?Set ORCH_PROMPT to the development task}"]

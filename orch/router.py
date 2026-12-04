@@ -9,6 +9,7 @@ from pathlib import Path
 
 from orch.ast_compressor import RepoMapExtractor
 from orch.config import OrchConfig, RoleTarget
+from orch.coordination import coordination_store, repository_namespace, worktree_lease_key
 from orch.drivers import HybridAgentDriver
 from orch.mcp_server import SharedMCPServer
 from orch.storage import BlackboardStore, HistoryRecord
@@ -46,6 +47,8 @@ class OrchestratorEngine:
         self.config = config
         self.session_id = f"sess-{uuid.uuid4().hex[:8]}"
         self.store = BlackboardStore(self.repo_root / config.deployment.db_path)
+        self.coordination_store = coordination_store()
+        self.coordination_namespace = repository_namespace(self.repo_root)
         self.wt_manager = WorktreeManager(
             self.repo_root,
             pool_size=config.deployment.worktree_pool_size,
@@ -196,9 +199,9 @@ class OrchestratorEngine:
                 logger.exception("Could not publish busy-agent rejection for %s", node.agent_id)
             return reason
 
-        lock_path = f"worktree:{node.agent_id}"
+        lock_path = worktree_lease_key(self.coordination_namespace, node.agent_id)
         lock_owner = f"{self.session_id}:{node.agent_id}"
-        acquired, lock_message = self.store.acquire_lock(
+        acquired, lock_message = self.coordination_store.acquire_lock(
             lock_path, lock_owner, "orchestrator_turn", ttl_seconds=120
         )
         if not acquired:
@@ -221,7 +224,7 @@ class OrchestratorEngine:
         async def maintain_lease() -> None:
             while True:
                 await asyncio.sleep(30)
-                if not self.store.renew_lock(lock_path, lock_owner, ttl_seconds=120):
+                if not self.coordination_store.renew_lock(lock_path, lock_owner, ttl_seconds=120):
                     return
 
         lease_task: asyncio.Task[None] = asyncio.create_task(maintain_lease())
@@ -284,7 +287,7 @@ class OrchestratorEngine:
             pending = [task for task in (turn_task, lease_task) if task is not None]
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
-            self.store.release_lock(lock_path, lock_owner)
+            self.coordination_store.release_lock(lock_path, lock_owner)
             self._active_agents.discard(node.agent_id)
         return node.last_error if node.status == "ERROR" else None
 
