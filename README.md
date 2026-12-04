@@ -32,6 +32,10 @@ orch run --headless "Corrigir a validação do endpoint de cadastro"
 
 O modo headless requer um prompt e termina com código diferente de zero se algum agente falhar. A TUI mostra o status dos agentes, erros, histórico e diffs. Selecione um agente em `MERGE_READY` e use `Ctrl+M` para integrar a branch depois que o Merge Gate passar.
 
+`deployment.worktree_pool_size` limita quantos agentes podem executar ao mesmo tempo. Uma nova tarefa para um agente que já está ativo é recusada e registrada, evitando que duas execuções alterem o mesmo worktree.
+
+Se o Merge Gate falhar, o branch é preservado. Corrija e faça commit das mudanças no worktree do agente; depois use `/gate <agente>` para repetir as verificações e `/merge <agente>` para integrar. Para pedir ao agente que continue explicitamente nesse branch, use `@<agente> <instrução>`. Uma nova tarefa normal não redefine branches ainda não integrados nem worktrees com alterações locais, para não descartar trabalho pendente.
+
 ## Provedores e permissões
 
 Para autenticação por API, os agentes recebem ferramentas limitadas a listar, ler e escrever arquivos no próprio worktree. O jail bloqueia caminhos externos, metadados Git/Orch e arquivos de credenciais, e o redator remove segredos detectados antes de enviar conteúdo lido ao provedor. Essas ferramentas de API não executam comandos de shell; os comandos de qualidade são definidos pelo operador em `merge_gate.commands`.

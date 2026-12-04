@@ -75,27 +75,84 @@ class WorktreeManager:
         routed_model: str,
         task_id: str,
         mcp_url: str,
+        resume_existing: bool = False,
     ) -> WorktreeSlot:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", agent_id):
             raise ValueError(f"Invalid agent ID for worktree: {agent_id!r}")
         base_branch = await self.ensure_repo_initialized()
         self.base_dir.mkdir(parents=True, exist_ok=True)
         wt_path = self.base_dir / agent_id
+        worktrees_root = self.base_dir.resolve()
+        resolved_wt_path = wt_path.resolve()
+        try:
+            resolved_wt_path.relative_to(worktrees_root)
+        except ValueError as exc:
+            raise RuntimeError(f"Agent worktree path escapes the configured pool: {resolved_wt_path}") from exc
         branch_name = f"ai/{agent_id}"
 
-        if not wt_path.exists():
+        if not resolved_wt_path.exists():
             code, out, err = await self._git("worktree", "add", "-B", branch_name, str(wt_path), base_branch)
         else:
-            code, out, err = await self._git("checkout", "-B", branch_name, base_branch, cwd=wt_path)
+            dirty, dirty_reason = await self._worktree_has_user_changes(resolved_wt_path)
+            if dirty:
+                raise RuntimeError(
+                    f"Existing worktree '{resolved_wt_path}' has uncommitted changes ({dirty_reason}); "
+                    "preserve or commit them before starting another task for this agent."
+                )
+            branch_code, _, branch_err = await self._git(
+                "show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"
+            )
+            preserve_unmerged_branch = False
+            if branch_code == 0:
+                ancestor_code, _, ancestor_err = await self._git(
+                    "merge-base", "--is-ancestor", branch_name, base_branch
+                )
+                if ancestor_code == 1:
+                    if not resume_existing:
+                        raise RuntimeError(
+                            f"Branch '{branch_name}' has unmerged work. Review/merge it, or use an explicit "
+                            "agent directive to continue on that branch."
+                        )
+                    # Explicit continuation keeps the existing unmerged branch checked out.
+                    preserve_unmerged_branch = True
+                elif ancestor_code != 0:
+                    raise RuntimeError(f"Unable to inspect pending work on '{branch_name}': {ancestor_err}")
+            elif branch_code != 1:
+                raise RuntimeError(f"Unable to inspect agent branch '{branch_name}': {branch_err}")
+            if not preserve_unmerged_branch:
+                code, out, err = await self._git("checkout", "-B", branch_name, base_branch, cwd=resolved_wt_path)
         if code != 0:
             raise RuntimeError(f"Unable to provision worktree '{wt_path}': {err or out}")
 
-        self._install_trailer_hook(wt_path, agent_id, provider, requested_model, routed_model, task_id)
-        self._inject_mcp_configs(wt_path, mcp_url)
+        self._install_trailer_hook(resolved_wt_path, agent_id, provider, requested_model, routed_model, task_id)
+        self._inject_mcp_configs(resolved_wt_path, mcp_url)
 
-        slot = WorktreeSlot(slot_id=agent_id, path=wt_path, branch=branch_name, assigned_agent=agent_id)
+        slot = WorktreeSlot(slot_id=agent_id, path=resolved_wt_path, branch=branch_name, assigned_agent=agent_id)
         self.slots.append(slot)
         return slot
+
+    async def _worktree_has_user_changes(self, worktree: Path) -> tuple[bool, str]:
+        for label, args in (
+            ("tracked working-tree changes", ("diff", "--quiet")),
+            ("staged changes", ("diff", "--cached", "--quiet")),
+        ):
+            code, _, err = await self._git(*args, cwd=worktree)
+            if code == 1:
+                return True, label
+            if code != 0:
+                raise RuntimeError(f"Unable to inspect existing worktree ({label}): {err}")
+
+        code, untracked, err = await self._git(
+            "ls-files", "--others", "--exclude-standard", "-z", "--", ".",
+            ":!.mcp.json", ":!.gemini", ":!.codex", ":!.orch_agent_meta.json",
+            cwd=worktree,
+        )
+        if code != 0:
+            raise RuntimeError(f"Unable to inspect untracked worktree files: {err}")
+        if untracked:
+            first_path = untracked.split("\0", 1)[0]
+            return True, f"untracked file {first_path!r}"
+        return False, ""
 
     def _install_trailer_hook(
         self,
@@ -159,11 +216,11 @@ class WorktreeManager:
         )
         if code != 0:
             raise RuntimeError(f"Unable to stage agent changes: {err}")
-        code, status, err = await self._git("status", "--porcelain", cwd=slot.path, env=env)
-        if code != 0 or not status.strip():
-            if code != 0:
-                raise RuntimeError(f"Unable to inspect agent changes: {err}")
+        code, _, err = await self._git("diff", "--cached", "--quiet", cwd=slot.path, env=env)
+        if code == 0:
             return "no_changes"
+        if code != 1:
+            raise RuntimeError(f"Unable to inspect staged agent changes: {err}")
 
         trailers = (
             f"\n\nAgent-ID: {slot.assigned_agent}\n"
@@ -204,6 +261,9 @@ class WorktreeManager:
         code, checked_out_branch, err = await self._git("branch", "--show-current", cwd=worktree)
         if code != 0 or checked_out_branch.strip() != branch:
             return False, f"Expected '{branch}' in its worktree: {err or checked_out_branch.strip()}"
+        dirty, dirty_reason = await self._worktree_has_user_changes(worktree)
+        if dirty:
+            return False, f"Worktree has uncommitted changes ({dirty_reason}); commit them before running the Merge Gate."
 
         code, out, err = await self._git("diff", "--check", f"{base_branch}...{branch}", cwd=worktree)
         if code != 0:
