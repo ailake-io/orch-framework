@@ -34,15 +34,43 @@ O modo headless requer um prompt e termina com código diferente de zero se algu
 
 `deployment.worktree_pool_size` limita quantos agentes podem executar ao mesmo tempo. Uma nova tarefa para um agente que já está ativo é recusada e registrada. Os leases ficam em um SQLite do usuário (`$XDG_STATE_HOME/orch-framework/coordination.db`, ou `~/.local/state/orch-framework/coordination.db`) e usam a URL `origin` para reconhecer clones do mesmo projeto na mesma máquina e conta. Configure `ORCH_COORDINATION_DB` para apontar ambientes locais/containers ao mesmo arquivo; o Compose usa `/workspace/.orch/coordination.db`, então para compartilhar os leases com o host defina `ORCH_COORDINATION_DB="$PWD/.orch/coordination.db"` no host. `ORCH_COORDINATION_NAMESPACE` define uma identidade comum se os clones não compartilham a mesma URL `origin`. Clones em máquinas diferentes precisam de um serviço de coordenação comum; SQLite local não coordena hosts.
 
-Para coordenar máquinas diferentes, inicie um serviço de leases em um host com banco persistente e exponha-o por HTTPS (por exemplo, através de um proxy TLS):
+O serviço HTTP pode ser executado na própria máquina para testar o caminho de coordenação remota entre processos ou clientes locais. O exemplo abaixo cria um segredo com acesso restrito, usa o banco persistente padrão e inicia o serviço apenas em loopback:
 
 ```bash
-export ORCH_COORDINATION_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
-export ORCH_COORDINATION_DB="$HOME/orch-coordination/coordination.db"
+install -d -m 700 "$HOME/.config/orch-framework"
+umask 077
+cat > "$HOME/.config/orch-framework/coordination.env" <<EOF
+ORCH_COORDINATION_TOKEN=$(python -c 'import secrets; print(secrets.token_urlsafe(32))')
+ORCH_COORDINATION_URL=http://127.0.0.1:8766
+ORCH_COORDINATION_DB="$HOME/.local/state/orch-framework/coordination.db"
+EOF
+set -a
+source "$HOME/.config/orch-framework/coordination.env"
+set +a
 orch coordination serve --host 127.0.0.1 --port 8766
 ```
 
-Em cada cliente, configure `ORCH_COORDINATION_URL` com a URL HTTPS do proxy e `ORCH_COORDINATION_TOKEN` com o mesmo segredo. `ORCH_COORDINATION_NAMESPACE` pode fixar a mesma identidade se as URLs `origin` diferirem. O serviço rejeita chaves sem namespace de repositório e os leases expiram se um cliente cair.
+Gere esse arquivo uma vez e reutilize o mesmo token no serviço e nos clientes. Se ele já existir, não execute novamente o bloco de criação para não substituir o segredo em uso.
+
+Deixe esse processo em execução. Em cada terminal cliente, carregue o mesmo arquivo antes de iniciar o `orch`:
+
+```bash
+set -a
+source "$HOME/.config/orch-framework/coordination.env"
+set +a
+orch run --headless "Sua tarefa"
+```
+
+O banco fica no estado do usuário; `ORCH_COORDINATION_DB` pode apontar para outro caminho persistente. O serviço local usa HTTP somente em `127.0.0.1`/`localhost`; isso não permite acesso de outras máquinas.
+
+Para coordenar máquinas diferentes, execute o serviço em um host acessível pela rede e use HTTPS com certificado confiável. Você pode terminar TLS em um proxy que encaminhe para o serviço em `127.0.0.1`, ou fornecer certificados diretamente ao serviço:
+
+```bash
+orch coordination serve --host 0.0.0.0 --port 8766 \
+  --certfile /caminho/fullchain.pem --keyfile /caminho/privkey.pem
+```
+
+Em cada cliente, configure `ORCH_COORDINATION_URL` com a URL HTTPS e `ORCH_COORDINATION_TOKEN` com o mesmo segredo de pelo menos 32 caracteres. Use o mesmo `ORCH_COORDINATION_NAMESPACE` se as URLs `origin` dos clones forem diferentes. O serviço autentica as requisições, aceita leases com TTL entre 30 e 3600 segundos e os leases expiram se um cliente cair. Sem certificados, o servidor recusa binds fora de loopback. Para encerrar o serviço em primeiro plano, use `Ctrl+C`.
 
 Para inspecionar worktrees antigos, rode `orch clean` (somente prévia). `orch clean --apply` remove apenas branches `ai/*` já integradas e worktrees limpos sem lease ativo; mudanças pendentes ou arquivos de configuração runtime alterados são mantidos.
 
