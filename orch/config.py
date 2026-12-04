@@ -50,7 +50,7 @@ class SecurityConfig(BaseModel):
     enforce_path_jail: bool = True
     redact_secrets: bool = True
     require_merge_gate: bool = True
-    gemini_cli_sandbox: Literal["auto", "required", "disabled"] = "auto"
+    gemini_cli_sandbox: Literal["auto", "required", "disabled"] = "required"
     blocked_commands: list[str] = Field(
         default_factory=lambda: [
             "rm -rf /",

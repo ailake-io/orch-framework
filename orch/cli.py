@@ -8,7 +8,7 @@ from pathlib import Path
 import yaml
 
 from orch.config import build_default_config, detect_environment, load_config
-from orch.coordination import coordination_store, repository_namespace
+from orch.coordination import lease_coordinator, repository_namespace, serve_coordination
 from orch.history import HistoryReporter
 from orch.router import OrchestratorEngine
 from orch.storage import BlackboardStore
@@ -104,7 +104,7 @@ def cmd_history(repo_root: Path, by_model: bool, export_fmt: str | None) -> None
 
 def cmd_clean(repo_root: Path, apply: bool) -> None:
     cfg = load_config(repo_root)
-    store = coordination_store()
+    coordinator = lease_coordinator(repo_root)
     namespace = repository_namespace(repo_root)
     manager = WorktreeManager(
         repo_root,
@@ -113,7 +113,9 @@ def cmd_clean(repo_root: Path, apply: bool) -> None:
         require_merge_gate=cfg.security.require_merge_gate,
         blocked_commands=cfg.security.blocked_commands,
     )
-    results = asyncio.run(manager.cleanup_worktrees(apply=apply, store=store, lock_namespace=namespace))
+    results = asyncio.run(
+        manager.cleanup_worktrees(apply=apply, lock_namespace=namespace, coordinator=coordinator)
+    )
     for result in results:
         print(result)
 
@@ -127,6 +129,14 @@ def main() -> None:
 
     clean_p = sub.add_parser("clean", help="Inspect stale managed worktrees; use --apply to remove safe candidates")
     clean_p.add_argument("--apply", action="store_true", help="Remove only clean, merged, unlocked worktrees and branches")
+
+    coordination_p = sub.add_parser("coordination", help="Run the shared worktree lease service")
+    coordination_sub = coordination_p.add_subparsers(dest="coordination_command", required=True)
+    serve_p = coordination_sub.add_parser("serve", help="Serve cross-machine leases over HTTP behind a trusted HTTPS proxy")
+    serve_p.add_argument("--host", default="127.0.0.1")
+    serve_p.add_argument("--port", type=int, default=8766)
+    serve_p.add_argument("--certfile")
+    serve_p.add_argument("--keyfile")
 
     run_p = sub.add_parser("run", help="Run a development task (TUI or one-shot --headless)")
     run_p.add_argument("prompt", nargs="?", default=None, help="Development task prompt")
@@ -149,6 +159,10 @@ def main() -> None:
 
     if args.command == "clean":
         cmd_clean(repo_root, apply=args.apply)
+        return
+
+    if args.command == "coordination" and args.coordination_command == "serve":
+        serve_coordination(host=args.host, port=args.port, certfile=args.certfile, keyfile=args.keyfile)
         return
 
     if args.command == "history":
