@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import subprocess
 from pathlib import Path
 
 from orch.config import DeploymentConfig, OrchConfig, ProviderConfig, RoleTarget, RoutingPolicy
@@ -19,6 +20,16 @@ def make_engine(root: Path) -> OrchestratorEngine:
         ),
     )
     return OrchestratorEngine(root, config)
+
+
+def make_clone(root: Path) -> None:
+    root.mkdir(parents=True)
+    subprocess.run(["git", "init", "-b", "main"], cwd=root, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "remote", "add", "origin", "git@github.com:ailake-io/orch-framework.git"],
+        cwd=root,
+        check=True,
+    )
 
 
 def test_agent_runs_are_serialized_and_duplicate_turn_is_rejected(tmp_path: Path) -> None:
@@ -67,8 +78,9 @@ def test_agent_runs_are_serialized_and_duplicate_turn_is_rejected(tmp_path: Path
     asyncio.run(scenario())
 
 
-def test_worktree_lease_rejects_a_second_engine_instance(tmp_path: Path) -> None:
+def test_worktree_lease_rejects_a_second_engine_instance(tmp_path: Path, monkeypatch) -> None:
     async def scenario() -> None:
+        monkeypatch.setenv("ORCH_COORDINATION_DB", str(tmp_path / "shared-coordination.db"))
         first = make_engine(tmp_path)
         second = make_engine(tmp_path)
         node = first.agents["alpha"]
@@ -81,6 +93,33 @@ def test_worktree_lease_rejects_a_second_engine_instance(tmp_path: Path) -> None
 
         first._run_agent_turn_impl = held_turn
         running = asyncio.create_task(first.run_agent_turn(node))
+        await entered.wait()
+        rejected = await second.run_agent_turn(second.agents["alpha"])
+        assert rejected and "another orch process" in rejected
+        release.set()
+        assert await running is None
+
+    asyncio.run(scenario())
+
+
+def test_worktree_lease_is_shared_between_clones_of_same_remote(tmp_path: Path, monkeypatch) -> None:
+    async def scenario() -> None:
+        monkeypatch.setenv("ORCH_COORDINATION_DB", str(tmp_path / "shared-coordination.db"))
+        first_root = tmp_path / "clone-one"
+        second_root = tmp_path / "clone-two"
+        make_clone(first_root)
+        make_clone(second_root)
+        first = make_engine(first_root)
+        second = make_engine(second_root)
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def held_turn(*args, **kwargs):
+            entered.set()
+            await release.wait()
+
+        first._run_agent_turn_impl = held_turn
+        running = asyncio.create_task(first.run_agent_turn(first.agents["alpha"]))
         await entered.wait()
         rejected = await second.run_agent_turn(second.agents["alpha"])
         assert rejected and "another orch process" in rejected

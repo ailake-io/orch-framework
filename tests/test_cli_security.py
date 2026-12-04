@@ -17,6 +17,61 @@ def make_driver(mode: str) -> HybridAgentDriver:
     return HybridAgentDriver(config, SimpleNamespace(store=None))
 
 
+def test_claude_cli_uses_restricted_workspace_tools(monkeypatch, tmp_path: Path) -> None:
+    captured: dict[str, object] = {}
+
+    class Process:
+        returncode = 0
+
+        async def communicate(self):
+            return b'{"result":"done"}\n', b""
+
+    async def spawn(*args, **kwargs):
+        captured["args"] = args
+        return Process()
+
+    driver = HybridAgentDriver(
+        OrchConfig(providers={"claude": ProviderConfig(auth="cli_login", binary="claude")}),
+        SimpleNamespace(store=None),
+    )
+    monkeypatch.setattr(drivers_module.shutil, "which", lambda _name: "/usr/bin/claude")
+    monkeypatch.setattr(drivers_module.asyncio, "create_subprocess_exec", spawn)
+    result = asyncio.run(driver._run_cli_headless("agent-a", "claude", "cli_login", "model", "task", tmp_path, False))
+
+    assert result.success
+    assert "--restricted" in captured["args"]
+    assert "--strict-mcp-config" in captured["args"]
+    assert "--bare" not in captured["args"]
+    assert "Bash" not in captured["args"]
+
+
+def test_codex_cli_ignores_user_config_and_uses_workspace_sandbox(monkeypatch, tmp_path: Path) -> None:
+    captured: dict[str, object] = {}
+
+    class Process:
+        returncode = 0
+
+        async def communicate(self):
+            return b'{"type":"completed"}\n', b""
+
+    async def spawn(*args, **kwargs):
+        captured["args"] = args
+        return Process()
+
+    driver = HybridAgentDriver(
+        OrchConfig(providers={"codex": ProviderConfig(auth="cli_login", binary="codex")}),
+        SimpleNamespace(store=None),
+    )
+    monkeypatch.setattr(drivers_module.shutil, "which", lambda _name: "/usr/bin/codex")
+    monkeypatch.setattr(drivers_module.asyncio, "create_subprocess_exec", spawn)
+    result = asyncio.run(driver._run_cli_headless("agent-a", "codex", "cli_login", "model", "task", tmp_path, False))
+
+    assert result.success
+    assert "workspace-write" in captured["args"]
+    assert "--ignore-user-config" in captured["args"]
+    assert "--ephemeral" in captured["args"]
+
+
 def test_gemini_auto_mode_uses_docker_sandbox_when_available(monkeypatch, tmp_path: Path) -> None:
     captured: dict[str, object] = {}
 

@@ -166,7 +166,7 @@ class HybridAgentDriver:
             cmd = [
                 "claude", "-p", prompt, "--model", model, "--output-format", "stream-json",
                 "--permission-mode", "acceptEdits", "--tools", "Read,Edit,Write,Glob,Grep",
-                "--disallowedTools", "mcp__*", "--bare",
+                "--disallowedTools", "mcp__*", "--restricted", "--strict-mcp-config",
             ]
             if continue_session:
                 cmd.append("--continue")
@@ -198,7 +198,7 @@ class HybridAgentDriver:
         elif provider == "codex":
             cmd = [
                 "codex", "exec", prompt, "-m", model, "--json", "--sandbox", "workspace-write",
-                "--ask-for-approval", "on-request",
+                "--ask-for-approval", "on-request", "--ignore-user-config", "--ephemeral",
             ]
             if auth_mode == "openrouter_cli" and or_key:
                 env["OPENAI_BASE_URL"] = "https://openrouter.ai/api/v1"

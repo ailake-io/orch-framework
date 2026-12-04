@@ -165,6 +165,7 @@ class WorktreeManager:
         apply: bool = False,
         active_lock_paths: set[str] | None = None,
         store: BlackboardStore | None = None,
+        lock_namespace: str | None = None,
     ) -> list[str]:
         """List or remove clean, merged worktrees under the managed pool."""
         base_branch = await self.ensure_repo_initialized()
@@ -185,9 +186,10 @@ class WorktreeManager:
                 results.append(f"KEEP {agent_id}: worktree path escapes managed directory")
                 continue
             lock_owner = f"clean:{uuid.uuid4().hex}"
+            lock_key = f"{lock_namespace}:worktree:{agent_id}" if lock_namespace else f"worktree:{agent_id}"
             if store is not None:
                 acquired, lock_message = store.acquire_lock(
-                    f"worktree:{agent_id}", lock_owner, "worktree_cleanup", ttl_seconds=120
+                    lock_key, lock_owner, "worktree_cleanup", ttl_seconds=120
                 )
                 if not acquired:
                     results.append(f"KEEP {agent_id}: an orch process holds its worktree lease ({lock_message})")
@@ -205,7 +207,7 @@ class WorktreeManager:
                 ))
             finally:
                 if store is not None:
-                    store.release_lock(f"worktree:{agent_id}", lock_owner)
+                    store.release_lock(lock_key, lock_owner)
         return results or ["No managed worktrees found."]
 
     async def _cleanup_one_worktree(
