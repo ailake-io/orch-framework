@@ -111,6 +111,43 @@ def test_merge_gate_blocks_failure_then_can_pass(tmp_path: Path) -> None:
     assert "git diff --check: passed" in detail
 
 
+def test_merge_gate_blocks_denied_commands_and_dirty_worktrees(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    make_repo(repo)
+    manager = WorktreeManager(
+        repo,
+        merge_gate=MergeGateConfig(commands=[[sys.executable, "-c", "print('blocked-command')"]]),
+        blocked_commands=["blocked-command"],
+    )
+    slot = provision(manager)
+    (slot.path / "src" / "module.py").write_text("VALUE = 2\n", encoding="utf-8")
+    asyncio.run(manager.commit_agent_changes(slot, "agent change", "openrouter", "model-a", "model-a", "task-a"))
+
+    passed, detail = asyncio.run(manager.run_quality_checks(slot.branch))
+    assert not passed
+    assert "blocked by security firewall" in detail
+
+    manager.firewall.blocked_patterns = []
+    (slot.path / "src" / "module.py").write_text("VALUE = 3\n", encoding="utf-8")
+    passed, detail = asyncio.run(manager.run_quality_checks(slot.branch))
+    assert not passed
+    assert "uncommitted changes" in detail
+
+
+def test_merge_gate_requires_at_least_one_configured_command(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    make_repo(repo)
+    manager = WorktreeManager(repo)
+    slot = provision(manager)
+    (slot.path / "src" / "module.py").write_text("VALUE = 2\n", encoding="utf-8")
+    asyncio.run(manager.commit_agent_changes(slot, "agent change", "openrouter", "model-a", "model-a", "task-a"))
+
+    passed, detail = asyncio.run(manager.run_quality_checks(slot.branch))
+
+    assert not passed
+    assert "No merge-gate commands configured" in detail
+
+
 def test_cleanup_only_removes_clean_merged_unlocked_worktrees(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     make_repo(repo)
