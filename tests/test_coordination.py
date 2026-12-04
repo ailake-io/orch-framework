@@ -1,0 +1,74 @@
+from __future__ import annotations
+
+import asyncio
+import os
+import socket
+import sys
+from pathlib import Path
+
+import httpx
+import pytest
+
+from orch.coordination import RemoteLeaseCoordinator, serve_coordination
+
+
+def test_coordination_service_refuses_public_plain_http(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("ORCH_COORDINATION_TOKEN", "test-coordination-secret-token-123456")
+    monkeypatch.setenv("ORCH_COORDINATION_DB", str(tmp_path / "server.db"))
+
+    with pytest.raises(ValueError, match="only binds to loopback without TLS"):
+        serve_coordination(host="0.0.0.0", port=8766)
+
+
+def test_remote_coordination_service_authenticates_and_serializes_leases(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        token = "test-coordination-secret-token-123456"
+        service_env = os.environ.copy()
+        service_env["ORCH_COORDINATION_DB"] = str(tmp_path / "server.db")
+        service_env["ORCH_COORDINATION_TOKEN"] = token
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "orch.cli",
+            "coordination",
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            env=service_env,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        service = RemoteLeaseCoordinator(f"http://127.0.0.1:{port}", token)
+        key = "repo:test-namespace:worktree:backend"
+        try:
+            for attempt in range(40):
+                try:
+                    acquired, _ = await service.acquire(key, "worker-a", "turn", 120)
+                    break
+                except httpx.ConnectError:
+                    if attempt == 39:
+                        pytest.fail("coordination service did not start")
+                    await asyncio.sleep(0.05)
+            assert acquired
+            other_acquired, message = await service.acquire(key, "worker-b", "turn", 120)
+            assert not other_acquired
+            assert "worker-a" in message
+            assert await service.renew(key, "worker-a", 120)
+
+            unauthorized = RemoteLeaseCoordinator(f"http://127.0.0.1:{port}", "x" * 40)
+            with pytest.raises(httpx.HTTPStatusError) as exc_info:
+                await unauthorized.acquire("repo:test:worktree:qa", "worker-c", "turn", 120)
+            assert exc_info.value.response.status_code == 401
+
+            await service.release(key, "worker-a")
+            assert (await service.acquire(key, "worker-b", "turn", 120))[0]
+        finally:
+            process.terminate()
+            await process.wait()
+
+    asyncio.run(scenario())

@@ -17,6 +17,11 @@ def make_driver(mode: str) -> HybridAgentDriver:
     return HybridAgentDriver(config, SimpleNamespace(store=None))
 
 
+def test_gemini_sandbox_is_required_by_default(tmp_path: Path) -> None:
+    assert SecurityConfig().gemini_cli_sandbox == "required"
+    assert load_config(tmp_path).security.gemini_cli_sandbox == "required"
+
+
 def test_claude_cli_uses_restricted_workspace_tools(monkeypatch, tmp_path: Path) -> None:
     captured: dict[str, object] = {}
 

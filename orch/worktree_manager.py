@@ -7,6 +7,7 @@ import re
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from orch.config import MergeGateConfig
 from orch.security import ShellFirewall, sanitized_process_environment
@@ -166,6 +167,7 @@ class WorktreeManager:
         active_lock_paths: set[str] | None = None,
         store: BlackboardStore | None = None,
         lock_namespace: str | None = None,
+        coordinator: Any = None,
     ) -> list[str]:
         """List or remove clean, merged worktrees under the managed pool."""
         base_branch = await self.ensure_repo_initialized()
@@ -187,7 +189,14 @@ class WorktreeManager:
                 continue
             lock_owner = f"clean:{uuid.uuid4().hex}"
             lock_key = f"{lock_namespace}:worktree:{agent_id}" if lock_namespace else f"worktree:{agent_id}"
-            if store is not None:
+            if coordinator is not None:
+                acquired, lock_message = await coordinator.acquire(
+                    lock_key, lock_owner, "worktree_cleanup", ttl_seconds=120
+                )
+                if not acquired:
+                    results.append(f"KEEP {agent_id}: an orch process holds its worktree lease ({lock_message})")
+                    continue
+            elif store is not None:
                 acquired, lock_message = store.acquire_lock(
                     lock_key, lock_owner, "worktree_cleanup", ttl_seconds=120
                 )
@@ -206,7 +215,9 @@ class WorktreeManager:
                     apply=apply,
                 ))
             finally:
-                if store is not None:
+                if coordinator is not None:
+                    await coordinator.release(lock_key, lock_owner)
+                elif store is not None:
                     store.release_lock(lock_key, lock_owner)
         return results or ["No managed worktrees found."]
 

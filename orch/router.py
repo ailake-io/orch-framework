@@ -9,7 +9,7 @@ from pathlib import Path
 
 from orch.ast_compressor import RepoMapExtractor
 from orch.config import OrchConfig, RoleTarget
-from orch.coordination import coordination_store, repository_namespace, worktree_lease_key
+from orch.coordination import lease_coordinator, repository_namespace, worktree_lease_key
 from orch.drivers import HybridAgentDriver
 from orch.mcp_server import SharedMCPServer
 from orch.storage import BlackboardStore, HistoryRecord
@@ -47,7 +47,7 @@ class OrchestratorEngine:
         self.config = config
         self.session_id = f"sess-{uuid.uuid4().hex[:8]}"
         self.store = BlackboardStore(self.repo_root / config.deployment.db_path)
-        self.coordination_store = coordination_store()
+        self.coordinator = lease_coordinator(self.repo_root)
         self.coordination_namespace = repository_namespace(self.repo_root)
         self.wt_manager = WorktreeManager(
             self.repo_root,
@@ -201,9 +201,24 @@ class OrchestratorEngine:
 
         lock_path = worktree_lease_key(self.coordination_namespace, node.agent_id)
         lock_owner = f"{self.session_id}:{node.agent_id}"
-        acquired, lock_message = self.coordination_store.acquire_lock(
-            lock_path, lock_owner, "orchestrator_turn", ttl_seconds=120
-        )
+        try:
+            acquired, lock_message = await self.coordinator.acquire(
+                lock_path, lock_owner, "orchestrator_turn", ttl_seconds=120
+            )
+        except Exception as exc:
+            reason = f"Could not reach the worktree coordination service; task was not started ({type(exc).__name__}: {exc})."
+            node.last_error = reason
+            try:
+                self.store.publish_event(
+                    agent_id=node.agent_id,
+                    provider=node.provider,
+                    model=node.model,
+                    event_type="turn_rejected",
+                    payload={"error": reason},
+                )
+            except Exception:
+                logger.exception("Could not publish coordination-service failure for %s", node.agent_id)
+            return reason
         if not acquired:
             reason = f"Agent worktree is already in use by another orch process ({lock_message})."
             try:
@@ -224,7 +239,7 @@ class OrchestratorEngine:
         async def maintain_lease() -> None:
             while True:
                 await asyncio.sleep(30)
-                if not self.coordination_store.renew_lock(lock_path, lock_owner, ttl_seconds=120):
+                if not await self.coordinator.renew(lock_path, lock_owner, ttl_seconds=120):
                     return
 
         lease_task: asyncio.Task[None] = asyncio.create_task(maintain_lease())
@@ -287,7 +302,10 @@ class OrchestratorEngine:
             pending = [task for task in (turn_task, lease_task) if task is not None]
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
-            self.coordination_store.release_lock(lock_path, lock_owner)
+            try:
+                await self.coordinator.release(lock_path, lock_owner)
+            except Exception:
+                logger.exception("Could not release lease for agent %s; it will expire automatically", node.agent_id)
             self._active_agents.discard(node.agent_id)
         return node.last_error if node.status == "ERROR" else None
 

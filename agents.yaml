@@ -77,7 +77,7 @@ security:
   enforce_path_jail: true
   redact_secrets: true
   require_merge_gate: true
-  gemini_cli_sandbox: auto  # auto | required | disabled; auto uses Docker when available
+  gemini_cli_sandbox: required  # required | auto | disabled; required fails closed without Docker
   blocked_commands:
     - "rm -rf /"
     - "rm -rf ~"
