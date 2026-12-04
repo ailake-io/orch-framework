@@ -1,0 +1,228 @@
+from __future__ import annotations
+
+import os
+import shutil
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from pydantic import BaseModel, Field
+
+
+AuthMode = Literal["cli_login", "api_key", "openrouter_cli"]
+TierName = Literal["fast", "balanced", "reasoning", "long_context"]
+
+
+class DeploymentConfig(BaseModel):
+    mode: Literal["local", "server", "cloud"] = "local"
+    worktree_pool_size: int = 4
+    mcp_transport: Literal["http", "stdio"] = "http"
+    mcp_host: str = "127.0.0.1"
+    mcp_port: int = 8765
+    db_path: str = ".orch/state.db"
+
+
+class ProviderConfig(BaseModel):
+    auth: AuthMode = "cli_login"
+    binary: str | None = None
+    base_url: str | None = None
+    routing: str = "throughput"
+    models: dict[str, str] = Field(default_factory=dict)
+    fallback_chain: list[str] = Field(default_factory=list)
+
+
+class RoleTarget(BaseModel):
+    provider: str
+    tier: str = "balanced"
+    model_override: str | None = None
+    escalate_to: RoleTarget | None = None
+
+
+class RoutingPolicy(BaseModel):
+    triage_router: RoleTarget = Field(
+        default_factory=lambda: RoleTarget(provider="gemini", tier="fast")
+    )
+    overflow_to_openrouter: bool = True
+    roles: dict[str, RoleTarget] = Field(default_factory=dict)
+
+
+class SecurityConfig(BaseModel):
+    enforce_path_jail: bool = True
+    redact_secrets: bool = True
+    require_merge_gate: bool = True
+    blocked_commands: list[str] = Field(
+        default_factory=lambda: [
+            "rm -rf /",
+            "rm -rf ~",
+            "git push --force",
+            "git push -f",
+            "sudo ",
+            "chmod 777",
+        ]
+    )
+
+
+class HistoryConfig(BaseModel):
+    enabled: bool = True
+    track_diffs: bool = True
+    retention_days: int = 90
+
+
+class OrchConfig(BaseModel):
+    deployment: DeploymentConfig = Field(default_factory=DeploymentConfig)
+    providers: dict[str, ProviderConfig] = Field(default_factory=dict)
+    routing_policy: RoutingPolicy = Field(default_factory=RoutingPolicy)
+    security: SecurityConfig = Field(default_factory=SecurityConfig)
+    history: HistoryConfig = Field(default_factory=HistoryConfig)
+    pinned_provider: str | None = None
+    pinned_model: str | None = None
+
+    def resolve_model(self, provider: str, tier: str = "balanced", override: str | None = None) -> str:
+        if self.pinned_model:
+            return self.pinned_model
+        if override:
+            return override
+        prov = self.providers.get(provider)
+        if not prov:
+            return tier
+        return prov.models.get(tier) or next(iter(prov.models.values()), "default")
+
+    def resolve_provider(self, requested_provider: str) -> str:
+        if self.pinned_provider:
+            return self.pinned_provider
+        return requested_provider
+
+    def hot_swap_role(self, role: str, provider: str | None = None, model: str | None = None) -> RoleTarget:
+        target = self.routing_policy.roles.get(role)
+        if not target:
+            target = RoleTarget(provider=provider or "openrouter", tier="balanced")
+            self.routing_policy.roles[role] = target
+        if provider:
+            target.provider = provider
+        if model:
+            target.model_override = model
+        return target
+
+    def pin_all(self, provider: str, model: str) -> None:
+        self.pinned_provider = provider
+        self.pinned_model = model
+
+
+def detect_environment() -> dict[str, dict[str, Any]]:
+    """Auto-detects authenticated CLIs and environment API keys."""
+    home = Path.home()
+    status: dict[str, dict[str, Any]] = {
+        "claude": {
+            "cli_installed": shutil.which("claude") is not None,
+            "cli_logged_in": (home / ".claude.json").exists() or (home / ".claude").exists(),
+            "api_key_set": bool(os.getenv("ANTHROPIC_API_KEY")),
+        },
+        "gemini": {
+            "cli_installed": shutil.which("gemini") is not None,
+            "cli_logged_in": (home / ".gemini").exists(),
+            "api_key_set": bool(os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")),
+        },
+        "codex": {
+            "cli_installed": shutil.which("codex") is not None,
+            "cli_logged_in": (home / ".codex").exists(),
+            "api_key_set": bool(os.getenv("OPENAI_API_KEY")),
+        },
+        "openrouter": {
+            "cli_installed": False,
+            "cli_logged_in": False,
+            "api_key_set": bool(os.getenv("OPENROUTER_API_KEY")),
+        },
+    }
+    return status
+
+
+def load_config(repo_root: Path) -> OrchConfig:
+    local_cfg = repo_root / "agents.yaml"
+    global_cfg = Path.home() / ".orch" / "config.yaml"
+    raw: dict[str, Any] = {}
+
+    if global_cfg.exists():
+        raw.update(yaml.safe_load(global_cfg.read_text(encoding="utf-8")) or {})
+    if local_cfg.exists():
+        raw.update(yaml.safe_load(local_cfg.read_text(encoding="utf-8")) or {})
+
+    if not raw:
+        return build_default_config()
+    return OrchConfig.model_validate(raw)
+
+
+def build_default_config() -> OrchConfig:
+    env = detect_environment()
+    claude_auth: AuthMode = "cli_login" if env["claude"]["cli_logged_in"] else "api_key"
+    gemini_auth: AuthMode = "cli_login" if env["gemini"]["cli_logged_in"] else "api_key"
+    codex_auth: AuthMode = "cli_login" if env["codex"]["cli_logged_in"] else "api_key"
+
+    return OrchConfig(
+        providers={
+            "claude": ProviderConfig(
+                auth=claude_auth,
+                binary="claude",
+                models={
+                    "fast": "claude-haiku-4-5",
+                    "balanced": "claude-sonnet-4-6",
+                    "reasoning": "claude-opus-4-6",
+                },
+            ),
+            "gemini": ProviderConfig(
+                auth=gemini_auth,
+                binary="gemini",
+                models={
+                    "fast": "gemini-2.5-flash-lite",
+                    "balanced": "gemini-2.5-flash",
+                    "long_context": "gemini-2.5-pro",
+                },
+            ),
+            "codex": ProviderConfig(
+                auth=codex_auth,
+                binary="codex",
+                models={
+                    "fast": "gpt-5-mini",
+                    "balanced": "gpt-5.2-codex",
+                    "reasoning": "o3",
+                },
+            ),
+            "openrouter": ProviderConfig(
+                auth="api_key",
+                base_url="https://openrouter.ai/api/v1",
+                routing="throughput",
+                models={
+                    "fast": "qwen/qwen-2.5-coder-32b-instruct",
+                    "balanced": "deepseek/deepseek-v3.2",
+                    "reasoning": "deepseek/deepseek-r1",
+                },
+                fallback_chain=[
+                    "qwen/qwen-2.5-coder-32b-instruct",
+                    "google/gemini-2.5-flash",
+                    "anthropic/claude-sonnet-4",
+                ],
+            ),
+        },
+        routing_policy=RoutingPolicy(
+            triage_router=RoleTarget(provider="gemini", tier="fast"),
+            overflow_to_openrouter=True,
+            roles={
+                "architect_and_backend": RoleTarget(
+                    provider="claude",
+                    tier="balanced",
+                    escalate_to=RoleTarget(provider="claude", tier="reasoning"),
+                ),
+                "frontend_and_codebase_scan": RoleTarget(
+                    provider="gemini",
+                    tier="long_context",
+                ),
+                "boilerplate_and_migrations": RoleTarget(
+                    provider="openrouter",
+                    tier="fast",
+                ),
+                "qa_and_tests": RoleTarget(
+                    provider="codex",
+                    tier="balanced",
+                ),
+            },
+        ),
+    )

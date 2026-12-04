@@ -1,0 +1,236 @@
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime
+from typing import Any
+
+from textual.app import App, ComposeResult
+from textual.containers import Horizontal, Vertical
+from textual.widgets import DataTable, Footer, Header, Input, RichLog, Static, TabbedContent, TabPane
+
+from orch.router import OrchestratorEngine
+
+
+class OrchTUI(App):
+    """Unified single-terminal control plane for multi-provider AI development."""
+
+    CSS = """
+    Screen {
+        layout: vertical;
+    }
+    #agents-table {
+        height: 9;
+        border: solid $accent;
+    }
+    #main-split {
+        height: 1fr;
+    }
+    #left-pane {
+        width: 52%;
+        border: solid $primary;
+    }
+    #right-pane {
+        width: 48%;
+        border: solid $secondary;
+    }
+    #command-input {
+        dock: bottom;
+        height: 3;
+    }
+    """
+
+    BINDINGS = [
+        ("ctrl+q", "quit", "Quit"),
+        ("ctrl+r", "refresh_diff", "Refresh Diff"),
+        ("ctrl+m", "merge_selected", "Merge Selected"),
+    ]
+
+    def __init__(self, engine: OrchestratorEngine, initial_prompt: str | None = None) -> None:
+        super().__init__()
+        self.engine = engine
+        self.initial_prompt = initial_prompt
+        self.selected_agent_id: str = next(iter(engine.agents.keys()), "backend")
+
+    def compose(self) -> ComposeResult:
+        yield Header(show_clock=True)
+        yield DataTable(id="agents-table")
+        with Horizontal(id="main-split"):
+            with Vertical(id="left-pane"):
+                with TabbedContent():
+                    with TabPane("Blackboard & Locks", id="tab-bb"):
+                        yield RichLog(id="blackboard-log", highlight=True, markup=True)
+                    with TabPane("Model History", id="tab-hist"):
+                        yield RichLog(id="history-log", highlight=True, markup=True)
+            with Vertical(id="right-pane"):
+                yield Static("Diff & Git Trailers Inspector (Ctrl+M to Merge)", id="diff-header")
+                yield RichLog(id="diff-view", highlight=True, markup=False)
+        yield Input(
+            placeholder="Command: /task <prompt> | @<agent> <msg> | /model <agent> <model> | /switch <agent> <prov> <model> | /merge <agent>",
+            id="command-input",
+        )
+        yield Footer()
+
+    async def on_mount(self) -> None:
+        table = self.query_one("#agents-table", DataTable)
+        table.cursor_type = "row"
+        table.add_columns("Agent", "Role", "Provider", "Auth", "Model", "Status", "Tokens (Cached)", "Cost ($)")
+        self._refresh_agents_table()
+
+        self.engine.start_services()
+        self.run_worker(self._listen_events(), exclusive=False)
+        self.set_interval(1.5, self._refresh_agents_table)
+
+        bb = self.query_one("#blackboard-log", RichLog)
+        bb.write(f"[bold green]MCP Blackboard active at {self.engine.mcp.url}[/bold green]")
+
+        if self.initial_prompt:
+            bb.write(f"[bold cyan]Dispatching task:[/bold cyan] {self.initial_prompt}")
+            self.run_worker(self.engine.dispatch_prompt(self.initial_prompt), exclusive=False)
+
+    def _refresh_agents_table(self) -> None:
+        table = self.query_one("#agents-table", DataTable)
+        table.clear()
+        for node in self.engine.agents.values():
+            tok_str = f"{node.tokens_total} ({node.cached_tokens})"
+            table.add_row(
+                node.agent_id,
+                node.role,
+                node.provider,
+                node.auth_mode,
+                node.model,
+                node.status,
+                tok_str,
+                f"${node.cost_usd:.4f}",
+                key=node.agent_id,
+            )
+
+    async def _listen_events(self) -> None:
+        q = self.engine.store.subscribe()
+        bb = self.query_one("#blackboard-log", RichLog)
+        hist = self.query_one("#history-log", RichLog)
+        try:
+            while True:
+                evt: dict[str, Any] = await q.get()
+                ts = datetime.now().strftime("%H:%M:%S")
+                etype = evt.get("event_type", "event")
+                agent = evt.get("agent_id", "system")
+
+                if etype == "history_recorded":
+                    hist.write(
+                        f"[bold]{ts}[/bold] [{evt.get('provider')}/{evt.get('routed_model')}] "
+                        f"([cyan]{agent}[/cyan]): {evt.get('summary')} (${evt.get('cost_usd', 0.0):.4f})"
+                    )
+                else:
+                    detail = evt.get("payload") or evt.get("file_path") or ""
+                    bb.write(f"[dim]{ts}[/dim] [bold yellow]{etype}[/bold yellow] ([cyan]{agent}[/cyan]): {detail}")
+                self._refresh_agents_table()
+        finally:
+            self.engine.store.unsubscribe(q)
+
+    async def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        if event.row_key and event.row_key.value:
+            self.selected_agent_id = str(event.row_key.value)
+            await self.action_refresh_diff()
+
+    async def action_refresh_diff(self) -> None:
+        node = self.engine.agents.get(self.selected_agent_id)
+        if not node:
+            return
+        header = self.query_one("#diff-header", Static)
+        header.update(f"Branch: {node.branch} | Model: {node.provider}/{node.model} (Ctrl+M to Merge)")
+        diff_text = await self.engine.wt_manager.get_branch_diff(node.branch)
+        diff_view = self.query_one("#diff-view", RichLog)
+        diff_view.clear()
+        diff_view.write(diff_text)
+
+    async def action_merge_selected(self) -> None:
+        node = self.engine.agents.get(self.selected_agent_id)
+        if not node:
+            return
+        bb = self.query_one("#blackboard-log", RichLog)
+        ok, msg = await self.engine.wt_manager.merge_branch(node.branch)
+        if ok:
+            node.status = "MERGED"
+            bb.write(f"[bold green]Merge Gate passed for {node.branch}:[/bold green] {msg}")
+        else:
+            bb.write(f"[bold red]Merge Gate conflict on {node.branch}:[/bold red] {msg}")
+        self._refresh_agents_table()
+
+    async def on_input_submitted(self, event: Input.Submitted) -> None:
+        raw = event.value.strip()
+        event.input.value = ""
+        if not raw:
+            return
+
+        bb = self.query_one("#blackboard-log", RichLog)
+
+        if raw.startswith("/task "):
+            goal = raw[6:].strip()
+            bb.write(f"[bold cyan]New Task:[/bold cyan] {goal}")
+            self.run_worker(self.engine.dispatch_prompt(goal), exclusive=False)
+
+        elif raw.startswith("@"):
+            parts = raw[1:].split(" ", 1)
+            target_id = parts[0]
+            msg = parts[1] if len(parts) > 1 else ""
+            node = self.engine.agents.get(target_id)
+            if node and msg:
+                bb.write(f"[bold magenta]Directive -> @{target_id}:[/bold magenta] {msg}")
+                self.run_worker(
+                    self.engine.run_agent_turn(node, extra_instruction=msg, continue_session=True),
+                    exclusive=False,
+                )
+            else:
+                bb.write(f"[red]Unknown agent '@{target_id}'[/red]")
+
+        elif raw.startswith("/model "):
+            _, agent_id, model_name = (raw.split(" ", 2) + ["", ""])[:3]
+            node = self.engine.agents.get(agent_id)
+            if node and model_name:
+                self.engine.config.hot_swap_role(node.role, model=model_name)
+                node.model = model_name
+                bb.write(f"[green]Hot-swapped {agent_id} model -> {model_name}[/green]")
+                self._refresh_agents_table()
+
+        elif raw.startswith("/switch "):
+            _, agent_id, prov, model_name = (raw.split(" ", 3) + ["", "", ""])[:4]
+            node = self.engine.agents.get(agent_id)
+            if node and prov and model_name:
+                self.engine.config.hot_swap_role(node.role, provider=prov, model=model_name)
+                node.provider = prov
+                node.model = model_name
+                bb.write(f"[green]Switched {agent_id} -> {prov}/{model_name}[/green]")
+                self._refresh_agents_table()
+
+        elif raw.startswith("/pin-all "):
+            _, prov, model_name = (raw.split(" ", 2) + ["", ""])[:3]
+            if prov and model_name:
+                self.engine.config.pin_all(prov, model_name)
+                for n in self.engine.agents.values():
+                    n.provider = prov
+                    n.model = model_name
+                bb.write(f"[yellow]Pinned all agents to {prov}/{model_name}[/yellow]")
+                self._refresh_agents_table()
+
+        elif raw.startswith("/pause "):
+            agent_id = raw.split(" ", 1)[1].strip()
+            if agent_id in self.engine.agents:
+                self.engine.agents[agent_id].paused = True
+                bb.write(f"[yellow]Paused {agent_id}[/yellow]")
+
+        elif raw.startswith("/resume "):
+            agent_id = raw.split(" ", 1)[1].strip()
+            if agent_id in self.engine.agents:
+                self.engine.agents[agent_id].paused = False
+                bb.write(f"[green]Resumed {agent_id}[/green]")
+
+        elif raw.startswith("/merge "):
+            self.selected_agent_id = raw.split(" ", 1)[1].strip()
+            await self.action_merge_selected()
+
+        else:
+            bb.write(f"[bold cyan]Task:[/bold cyan] {raw}")
+            self.run_worker(self.engine.dispatch_prompt(raw), exclusive=False)
+
+    async def on_unmount(self) -> None:
+        self.engine.stop_services()
