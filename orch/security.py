@@ -1,12 +1,39 @@
 from __future__ import annotations
 
 import math
+import os
 import re
 from pathlib import Path
 
 
 class SecurityViolationError(PermissionError):
     """Raised when an agent attempts a disallowed path or shell operation."""
+
+
+def sanitized_process_environment(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Return a small, non-secret environment for tools and project commands."""
+    allowed = {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "LANG",
+        "LC_ALL",
+        "TERM",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "SYSTEMROOT",
+        "WINDIR",
+        "PATHEXT",
+    }
+    env = {key: value for key, value in os.environ.items() if key in allowed}
+    env.update(extra or {})
+    return env
 
 
 class SecretRedactor:
@@ -26,7 +53,9 @@ class SecretRedactor:
         ),
         (
             "GENERIC_SECRET_ASSIGNMENT",
-            re.compile(r"(?i)(api_key|secret_key|password|passwd|access_token|auth_token)\s*[:=]\s*['\"]([^'\"]{12,})['\"]"),
+            re.compile(
+                r"(?i)([\"']?(?:api_key|secret_key|password|passwd|access_token|auth_token)[\"']?\s*[:=]\s*)([\"'])([^\"']{12,})\2"
+            ),
         ),
     ]
 
@@ -51,6 +80,8 @@ class SecretRedactor:
             def _repl(match: re.Match[str], tag: str = label) -> str:
                 nonlocal redactions
                 redactions += 1
+                if tag == "GENERIC_SECRET_ASSIGNMENT":
+                    return f"{match.group(1)}{match.group(2)}[REDACTED:{tag}]{match.group(2)}"
                 if match.lastindex and match.lastindex >= 2:
                     return f"{match.group(1)}='[REDACTED:{tag}]'"
                 return f"[REDACTED:{tag}]"
@@ -67,11 +98,24 @@ class PathJail:
         ".env",
         ".env.local",
         ".env.production",
+        ".npmrc",
+        ".pypirc",
+        ".netrc",
+        ".dockercfg",
+        ".dockerconfigjson",
         "id_rsa",
         "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
         "credentials.json",
+        "credentials.yaml",
+        "credentials.yml",
+        "secrets.json",
+        "secrets.yaml",
+        "secrets.yml",
+        "service-account.json",
     }
-    BLOCKED_PARTS = {".git", ".orch", ".aws", ".ssh"}
+    BLOCKED_PARTS = {".git", ".orch", ".aws", ".azure", ".ssh", ".gnupg", ".kube"}
 
     def __init__(self, worktree_root: Path, enforce: bool = True) -> None:
         self.root = worktree_root.resolve()
@@ -101,7 +145,11 @@ class PathJail:
             (
                 part
                 for part in relative_parts
-                if part.lower() in self.SENSITIVE_NAMES or part.lower().startswith(".env.")
+                if part.lower() in self.SENSITIVE_NAMES
+                or part.lower().startswith(".env.")
+                or part.lower().startswith("id_")
+                or ("credential" in part.lower() and Path(part).suffix.lower() in {".json", ".yml", ".yaml", ".toml"})
+                or ("secret" in part.lower() and Path(part).suffix.lower() in {".json", ".yml", ".yaml", ".toml"})
             ),
             None,
         )
@@ -114,7 +162,7 @@ class PathJail:
 
 
 class ShellFirewall:
-    """Blocks destructive commands before execution inside agent worktrees."""
+    """Rejects configured deny-list patterns in Merge Gate command arguments."""
 
     def __init__(self, blocked_patterns: list[str]) -> None:
         self.blocked_patterns = [p.lower() for p in blocked_patterns]

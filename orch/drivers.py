@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import os
 import shutil
@@ -11,9 +12,10 @@ from typing import Any
 
 import httpx
 
+from orch.api_workspace import AgentWorkspace
 from orch.config import OrchConfig
 from orch.mcp_server import SharedMCPServer
-from orch.security import ShellFirewall
+from orch.security import sanitized_process_environment
 
 
 @dataclass
@@ -40,7 +42,47 @@ class HybridAgentDriver:
     def __init__(self, config: OrchConfig, mcp_server: SharedMCPServer) -> None:
         self.config = config
         self.mcp = mcp_server
-        self.firewall = ShellFirewall(config.security.blocked_commands)
+
+    @staticmethod
+    def _workspace_tool_specs() -> list[dict[str, Any]]:
+        return [
+            {
+                "name": "list_files",
+                "description": "List text and source files in the assigned worktree.",
+                "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
+            },
+            {
+                "name": "read_file",
+                "description": "Read a UTF-8 text file from the assigned worktree.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string", "description": "Worktree-relative path"}},
+                    "required": ["path"],
+                    "additionalProperties": False,
+                },
+            },
+            {
+                "name": "write_file",
+                "description": "Create or replace a UTF-8 text file in the assigned worktree.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Worktree-relative path"},
+                        "content": {"type": "string", "description": "Complete file content"},
+                    },
+                    "required": ["path", "content"],
+                    "additionalProperties": False,
+                },
+            },
+        ]
+
+    @staticmethod
+    def _content_text(content: Any) -> str:
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            return "".join(item.get("text", "") for item in content if isinstance(item, dict))
+        return ""
 
     async def execute(
         self,
@@ -56,41 +98,52 @@ class HybridAgentDriver:
         auth_mode = prov_cfg.auth if prov_cfg else "api_key"
         start = time.perf_counter()
 
-        if auth_mode in ("cli_login", "openrouter_cli"):
-            res = await self._run_cli_headless(
-                agent_id=agent_id,
-                provider=provider,
-                auth_mode=auth_mode,
-                model=model,
-                prompt=f"{system_prefix}\n\n{dynamic_prompt}",
-                worktree_path=worktree_path,
-                continue_session=continue_session,
-            )
-            if res.rate_limited and self.config.routing_policy.overflow_to_openrouter and os.getenv("OPENROUTER_API_KEY"):
-                or_model = self.config.resolve_model("openrouter", "balanced")
+        try:
+            if auth_mode in ("cli_login", "openrouter_cli"):
+                res = await self._run_cli_headless(
+                    agent_id=agent_id,
+                    provider=provider,
+                    auth_mode=auth_mode,
+                    model=model,
+                    prompt=f"{system_prefix}\n\n{dynamic_prompt}",
+                    worktree_path=worktree_path,
+                    continue_session=continue_session,
+                )
+                if res.rate_limited and self.config.routing_policy.overflow_to_openrouter and os.getenv("OPENROUTER_API_KEY"):
+                    or_model = self.config.resolve_model("openrouter", "balanced")
+                    res = await self._run_openrouter_api(
+                        agent_id=agent_id,
+                        model=or_model,
+                        system_prefix=system_prefix,
+                        dynamic_prompt=dynamic_prompt,
+                        worktree_path=worktree_path,
+                    )
+            elif provider == "openrouter":
                 res = await self._run_openrouter_api(
                     agent_id=agent_id,
-                    model=or_model,
+                    model=model,
                     system_prefix=system_prefix,
                     dynamic_prompt=dynamic_prompt,
                     worktree_path=worktree_path,
                 )
-        elif provider == "openrouter":
-            res = await self._run_openrouter_api(
-                agent_id=agent_id,
-                model=model,
-                system_prefix=system_prefix,
-                dynamic_prompt=dynamic_prompt,
-                worktree_path=worktree_path,
-            )
-        else:
-            res = await self._run_direct_api(
+            else:
+                res = await self._run_direct_api(
+                    agent_id=agent_id,
+                    provider=provider,
+                    model=model,
+                    system_prefix=system_prefix,
+                    dynamic_prompt=dynamic_prompt,
+                    worktree_path=worktree_path,
+                )
+        except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError) as exc:
+            res = DriverResult(
                 agent_id=agent_id,
                 provider=provider,
-                model=model,
-                system_prefix=system_prefix,
-                dynamic_prompt=dynamic_prompt,
-                worktree_path=worktree_path,
+                auth_mode=auth_mode,
+                requested_model=model,
+                routed_model=model,
+                output_text=f"Provider execution failed: {type(exc).__name__}: {exc}",
+                success=False,
             )
 
         res.latency_ms = int((time.perf_counter() - start) * 1000)
@@ -106,11 +159,15 @@ class HybridAgentDriver:
         worktree_path: Path,
         continue_session: bool,
     ) -> DriverResult:
-        env = {**os.environ, "AGENT_ID": agent_id}
+        env = sanitized_process_environment({"AGENT_ID": agent_id})
         or_key = os.getenv("OPENROUTER_API_KEY", "")
 
         if provider == "claude":
-            cmd = ["claude", "-p", prompt, "--model", model, "--output-format", "stream-json", "--permission-mode", "acceptEdits"]
+            cmd = [
+                "claude", "-p", prompt, "--model", model, "--output-format", "stream-json",
+                "--permission-mode", "acceptEdits", "--tools", "Read,Edit,Write,Glob,Grep",
+                "--disallowedTools", "mcp__*", "--bare",
+            ]
             if continue_session:
                 cmd.append("--continue")
             if auth_mode == "openrouter_cli" and or_key:
@@ -119,9 +176,26 @@ class HybridAgentDriver:
                 env["ANTHROPIC_API_KEY"] = ""
                 env["ANTHROPIC_DEFAULT_SONNET_MODEL"] = model
         elif provider == "gemini":
-            cmd = ["gemini", "-p", prompt, "-m", model, "--output-format", "stream-json"]
+            cmd = ["gemini", "-p", prompt, "-m", model, "--output-format", "stream-json", "--approval-mode", "auto_edit"]
+            sandbox_mode = self.config.security.gemini_cli_sandbox
+            docker_available = shutil.which("docker") is not None
+            if sandbox_mode == "required" and not docker_available:
+                return DriverResult(
+                    agent_id=agent_id,
+                    provider=provider,
+                    auth_mode=auth_mode,
+                    requested_model=model,
+                    routed_model=model,
+                    output_text="Gemini CLI sandbox is required but Docker was not found in PATH.",
+                    success=False,
+                )
+            if sandbox_mode == "required" or (sandbox_mode == "auto" and docker_available):
+                cmd.append("--sandbox")
         elif provider == "codex":
-            cmd = ["codex", "exec", prompt, "-m", model, "--json", "--sandbox", "workspace-write", "--trust"]
+            cmd = [
+                "codex", "exec", prompt, "-m", model, "--json", "--sandbox", "workspace-write",
+                "--ask-for-approval", "on-request",
+            ]
             if auth_mode == "openrouter_cli" and or_key:
                 env["OPENAI_BASE_URL"] = "https://openrouter.ai/api/v1"
                 env["OPENAI_API_KEY"] = or_key
@@ -129,6 +203,10 @@ class HybridAgentDriver:
             return await self._run_openrouter_api(agent_id, model, "", prompt, worktree_path)
 
         binary = cmd[0]
+        provider_config = self.config.providers.get(provider)
+        if provider_config and provider_config.binary:
+            binary = provider_config.binary
+            cmd[0] = binary
         if shutil.which(binary) is None:
             return DriverResult(
                 agent_id=agent_id,
@@ -147,7 +225,20 @@ class HybridAgentDriver:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        out_bytes, err_bytes = await proc.communicate()
+        try:
+            out_bytes, err_bytes = await asyncio.wait_for(proc.communicate(), timeout=900)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.communicate()
+            return DriverResult(
+                agent_id=agent_id,
+                provider=provider,
+                auth_mode=auth_mode,
+                requested_model=model,
+                routed_model=model,
+                output_text="Provider CLI timed out after 900 seconds and was terminated.",
+                success=False,
+            )
         stdout = out_bytes.decode("utf-8", errors="ignore")
         stderr = err_bytes.decode("utf-8", errors="ignore")
 
@@ -212,56 +303,141 @@ class HybridAgentDriver:
         prov_cfg = self.config.providers.get("openrouter")
         fallbacks = prov_cfg.fallback_chain if prov_cfg else []
         models_list = [model] + [m for m in fallbacks if m != model]
-
-        payload: dict[str, Any] = {
-            "model": model,
-            "models": models_list[:3],
-            "provider": {"sort": prov_cfg.routing if prov_cfg else "throughput"},
-            "messages": [
-                {"role": "system", "content": system_prefix},
-                {"role": "user", "content": dynamic_prompt},
-            ],
-        }
-
         headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
-            "HTTP-Referer": "https://github.com/orch-ai/orch",
+            "HTTP-Referer": "https://github.com/ailake-io/orch-framework",
             "X-Title": "orch-multi-ai-framework",
         }
+        return await self._run_openai_compatible_tools(
+            agent_id=agent_id,
+            provider="openrouter",
+            model=model,
+            system_prefix=system_prefix,
+            dynamic_prompt=dynamic_prompt,
+            worktree_path=worktree_path,
+            api_key=api_key,
+            url="https://openrouter.ai/api/v1/chat/completions",
+            headers=headers,
+            models=models_list[:3],
+            provider_sort=prov_cfg.routing if prov_cfg else "throughput",
+        )
+
+    async def _run_openai_compatible_tools(
+        self,
+        agent_id: str,
+        provider: str,
+        model: str,
+        system_prefix: str,
+        dynamic_prompt: str,
+        worktree_path: Path,
+        api_key: str,
+        url: str,
+        headers: dict[str, str],
+        models: list[str] | None = None,
+        provider_sort: str | None = None,
+    ) -> DriverResult:
+        workspace = AgentWorkspace(
+            worktree_path, agent_id, self.mcp.store,
+            self.config.security.enforce_path_jail, self.config.security.redact_secrets,
+        )
+        tools = [
+            {"type": "function", "function": spec}
+            for spec in self._workspace_tool_specs()
+        ]
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": system_prefix},
+            {"role": "user", "content": dynamic_prompt},
+        ]
+        prompt_tokens = cached_tokens = completion_tokens = 0
+        cost_usd = 0.0
+        files_modified: list[str] = []
+        routed_model = model
+        final_text = ""
 
         async with httpx.AsyncClient(timeout=120.0) as client:
-            resp = await client.post("https://openrouter.ai/api/v1/chat/completions", json=payload, headers=headers)
-            if resp.status_code >= 400:
-                return DriverResult(
-                    agent_id=agent_id,
-                    provider="openrouter",
-                    auth_mode="api_key",
-                    requested_model=model,
-                    routed_model=model,
-                    output_text=f"OpenRouter HTTP {resp.status_code}: {resp.text[:300]}",
-                    success=False,
-                    rate_limited=(resp.status_code == 429),
-                )
-            data = resp.json()
+            for _ in range(12):
+                payload: dict[str, Any] = {
+                    "model": model,
+                    "messages": messages,
+                    "tools": tools,
+                    "tool_choice": "auto",
+                }
+                if models:
+                    payload["models"] = models
+                if provider_sort:
+                    payload["provider"] = {"sort": provider_sort}
+                resp = await client.post(url, json=payload, headers=headers)
+                if resp.status_code >= 400:
+                    return DriverResult(
+                        agent_id=agent_id,
+                        provider=provider,
+                        auth_mode="api_key",
+                        requested_model=model,
+                        routed_model=model,
+                        output_text=f"{provider} HTTP {resp.status_code}: {resp.text[:300]}",
+                        success=False,
+                        rate_limited=(resp.status_code == 429),
+                    )
+                data = resp.json()
+                routed_model = data.get("model", routed_model)
+                usage = data.get("usage") or {}
+                prompt_tokens += int(usage.get("prompt_tokens", 0) or 0)
+                completion_tokens += int(usage.get("completion_tokens", 0) or 0)
+                cached_tokens += int((usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0) or 0)
+                cost_usd += float(usage.get("cost", 0.0) or 0.0)
 
-        choice = (data.get("choices") or [{}])[0]
-        content = (choice.get("message") or {}).get("content", "")
-        usage = data.get("usage") or {}
-        routed = data.get("model", model)
+                choice = (data.get("choices") or [{}])[0]
+                message = choice.get("message") or {}
+                messages.append(message)
+                final_text = self._content_text(message.get("content") or message.get("refusal")) or final_text
+                calls = message.get("tool_calls") or []
+                if not calls:
+                    return DriverResult(
+                        agent_id=agent_id,
+                        provider=provider,
+                        auth_mode="api_key",
+                        requested_model=model,
+                        routed_model=routed_model,
+                        output_text=final_text,
+                        files_modified=files_modified,
+                        prompt_tokens=prompt_tokens,
+                        cached_tokens=cached_tokens,
+                        completion_tokens=completion_tokens,
+                        cost_usd=cost_usd,
+                        success=bool(final_text.strip()),
+                    )
+
+                for call in calls:
+                    function = call.get("function") or {}
+                    try:
+                        arguments = json.loads(function.get("arguments") or "{}")
+                    except json.JSONDecodeError:
+                        arguments = {}
+                    result = workspace.invoke(function.get("name", ""), arguments)
+                    if function.get("name") == "write_file" and result.get("ok"):
+                        files_modified.append(result["path"])
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call.get("id", ""),
+                            "content": json.dumps(result, ensure_ascii=False),
+                        }
+                    )
 
         return DriverResult(
             agent_id=agent_id,
-            provider="openrouter",
+            provider=provider,
             auth_mode="api_key",
             requested_model=model,
-            routed_model=routed,
-            output_text=content,
-            prompt_tokens=int(usage.get("prompt_tokens", 0)),
-            cached_tokens=int((usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)),
-            completion_tokens=int(usage.get("completion_tokens", 0)),
-            cost_usd=float(usage.get("cost", 0.0) or 0.0),
-            success=True,
+            routed_model=routed_model,
+            output_text=final_text or "API tool-call limit reached before a final response.",
+            files_modified=files_modified,
+            prompt_tokens=prompt_tokens,
+            cached_tokens=cached_tokens,
+            completion_tokens=completion_tokens,
+            cost_usd=cost_usd,
+            success=False,
         )
 
     async def _run_direct_api(
@@ -273,100 +449,238 @@ class HybridAgentDriver:
         dynamic_prompt: str,
         worktree_path: Path,
     ) -> DriverResult:
-        # Routes direct API calls cleanly through provider endpoints
         if provider == "openai" or provider == "codex":
             key = os.getenv("OPENAI_API_KEY", "")
-            url = "https://api.openai.com/v1/chat/completions"
-            headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
-            body = {
-                "model": model,
-                "messages": [
-                    {"role": "system", "content": system_prefix},
-                    {"role": "user", "content": dynamic_prompt},
-                ],
-            }
-            async with httpx.AsyncClient(timeout=120.0) as client:
-                r = await client.post(url, json=body, headers=headers)
-                if r.status_code >= 400:
-                    return DriverResult(agent_id, provider, "api_key", model, model, r.text[:300], success=False)
-                d = r.json()
-            text = d["choices"][0]["message"]["content"]
-            u = d.get("usage", {})
-            return DriverResult(
+            if not key:
+                return self._missing_key_result(agent_id, provider, model, "OPENAI_API_KEY")
+            return await self._run_openai_compatible_tools(
                 agent_id=agent_id,
                 provider=provider,
-                auth_mode="api_key",
-                requested_model=model,
-                routed_model=model,
-                output_text=text,
-                prompt_tokens=u.get("prompt_tokens", 0),
-                completion_tokens=u.get("completion_tokens", 0),
-                success=True,
+                model=model,
+                system_prefix=system_prefix,
+                dynamic_prompt=dynamic_prompt,
+                worktree_path=worktree_path,
+                api_key=key,
+                url="https://api.openai.com/v1/chat/completions",
+                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
             )
 
         if provider == "anthropic" or provider == "claude":
             key = os.getenv("ANTHROPIC_API_KEY", "")
-            url = "https://api.anthropic.com/v1/messages"
-            headers = {
-                "x-api-key": key,
-                "anthropic-version": "2023-06-01",
-                "Content-Type": "application/json",
-            }
-            body = {
-                "model": model,
-                "max_tokens": 4096,
-                "system": [
-                    {"type": "text", "text": system_prefix, "cache_control": {"type": "ephemeral"}}
-                ],
-                "messages": [{"role": "user", "content": dynamic_prompt}],
-            }
-            async with httpx.AsyncClient(timeout=120.0) as client:
-                r = await client.post(url, json=body, headers=headers)
-                if r.status_code >= 400:
-                    return DriverResult(agent_id, provider, "api_key", model, model, r.text[:300], success=False)
-                d = r.json()
-            text = "".join(blk.get("text", "") for blk in d.get("content", []))
-            u = d.get("usage", {})
-            return DriverResult(
-                agent_id=agent_id,
-                provider=provider,
-                auth_mode="api_key",
-                requested_model=model,
-                routed_model=model,
-                output_text=text,
-                prompt_tokens=u.get("input_tokens", 0),
-                cached_tokens=u.get("cache_read_input_tokens", 0),
-                completion_tokens=u.get("output_tokens", 0),
-                success=True,
+            if not key:
+                return self._missing_key_result(agent_id, provider, model, "ANTHROPIC_API_KEY")
+            return await self._run_anthropic_tools(
+                agent_id, provider, model, system_prefix, dynamic_prompt, worktree_path, key
             )
 
         if provider == "gemini":
             key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY", "")
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
-            body = {
-                "systemInstruction": {"parts": [{"text": system_prefix}]},
-                "contents": [{"role": "user", "parts": [{"text": dynamic_prompt}]}],
-            }
-            async with httpx.AsyncClient(timeout=120.0) as client:
-                r = await client.post(url, json=body)
-                if r.status_code >= 400:
-                    return DriverResult(agent_id, provider, "api_key", model, model, r.text[:300], success=False)
-                d = r.json()
-            cands = d.get("candidates") or [{}]
-            parts = ((cands[0].get("content") or {}).get("parts")) or [{}]
-            text = "".join(p.get("text", "") for p in parts)
-            u = d.get("usageMetadata", {})
-            return DriverResult(
-                agent_id=agent_id,
-                provider=provider,
-                auth_mode="api_key",
-                requested_model=model,
-                routed_model=model,
-                output_text=text,
-                prompt_tokens=u.get("promptTokenCount", 0),
-                cached_tokens=u.get("cachedContentTokenCount", 0),
-                completion_tokens=u.get("candidatesTokenCount", 0),
-                success=True,
+            if not key:
+                return self._missing_key_result(agent_id, provider, model, "GEMINI_API_KEY")
+            return await self._run_gemini_tools(
+                agent_id, provider, model, system_prefix, dynamic_prompt, worktree_path, key
             )
 
         return DriverResult(agent_id, provider, "api_key", model, model, f"Unsupported provider: {provider}", success=False)
+
+    @staticmethod
+    def _missing_key_result(agent_id: str, provider: str, model: str, variable: str) -> DriverResult:
+        return DriverResult(
+            agent_id=agent_id,
+            provider=provider,
+            auth_mode="api_key",
+            requested_model=model,
+            routed_model=model,
+            output_text=f"Required environment variable {variable} is not set.",
+            success=False,
+        )
+
+    async def _run_anthropic_tools(
+        self,
+        agent_id: str,
+        provider: str,
+        model: str,
+        system_prefix: str,
+        dynamic_prompt: str,
+        worktree_path: Path,
+        api_key: str,
+    ) -> DriverResult:
+        workspace = AgentWorkspace(
+            worktree_path, agent_id, self.mcp.store,
+            self.config.security.enforce_path_jail, self.config.security.redact_secrets,
+        )
+        tools = [
+            {"name": spec["name"], "description": spec["description"], "input_schema": spec["parameters"]}
+            for spec in self._workspace_tool_specs()
+        ]
+        headers = {
+            "x-api-key": api_key,
+            "anthropic-version": "2023-06-01",
+            "Content-Type": "application/json",
+        }
+        messages: list[dict[str, Any]] = [{"role": "user", "content": dynamic_prompt}]
+        prompt_tokens = cached_tokens = completion_tokens = 0
+        files_modified: list[str] = []
+        final_text = ""
+
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            for _ in range(12):
+                payload = {
+                    "model": model,
+                    "max_tokens": 4096,
+                    "system": system_prefix,
+                    "tools": tools,
+                    "messages": messages,
+                }
+                resp = await client.post("https://api.anthropic.com/v1/messages", json=payload, headers=headers)
+                if resp.status_code >= 400:
+                    return DriverResult(
+                        agent_id, provider, "api_key", model, model,
+                        f"Anthropic HTTP {resp.status_code}: {resp.text[:300]}",
+                        success=False,
+                        rate_limited=(resp.status_code == 429),
+                    )
+                data = resp.json()
+                usage = data.get("usage") or {}
+                prompt_tokens += int(usage.get("input_tokens", 0) or 0)
+                cached_tokens += int(usage.get("cache_read_input_tokens", 0) or 0)
+                completion_tokens += int(usage.get("output_tokens", 0) or 0)
+                content_blocks = data.get("content") or []
+                final_text += "".join(block.get("text", "") for block in content_blocks if block.get("type") == "text")
+                calls = [block for block in content_blocks if block.get("type") == "tool_use"]
+                if not calls:
+                    return DriverResult(
+                        agent_id, provider, "api_key", model, model, final_text,
+                        files_modified=files_modified,
+                        prompt_tokens=prompt_tokens,
+                        cached_tokens=cached_tokens,
+                        completion_tokens=completion_tokens,
+                        success=bool(final_text.strip()),
+                    )
+
+                messages.append({"role": "assistant", "content": content_blocks})
+                results = []
+                for call in calls:
+                    result = workspace.invoke(call.get("name", ""), call.get("input") or {})
+                    if call.get("name") == "write_file" and result.get("ok"):
+                        files_modified.append(result["path"])
+                    results.append(
+                        {"type": "tool_result", "tool_use_id": call.get("id", ""), "content": json.dumps(result, ensure_ascii=False)}
+                    )
+                messages.append({"role": "user", "content": results})
+
+        return DriverResult(
+            agent_id, provider, "api_key", model, model,
+            final_text or "API tool-call limit reached before a final response.",
+            files_modified=files_modified,
+            prompt_tokens=prompt_tokens,
+            cached_tokens=cached_tokens,
+            completion_tokens=completion_tokens,
+            success=False,
+        )
+
+    async def _run_gemini_tools(
+        self,
+        agent_id: str,
+        provider: str,
+        model: str,
+        system_prefix: str,
+        dynamic_prompt: str,
+        worktree_path: Path,
+        api_key: str,
+    ) -> DriverResult:
+        workspace = AgentWorkspace(
+            worktree_path, agent_id, self.mcp.store,
+            self.config.security.enforce_path_jail, self.config.security.redact_secrets,
+        )
+
+        def gemini_schema(value: Any) -> Any:
+            if isinstance(value, list):
+                return [gemini_schema(item) for item in value]
+            if isinstance(value, dict):
+                result = {key: gemini_schema(item) for key, item in value.items()}
+                if isinstance(result.get("type"), str):
+                    result["type"] = result["type"].upper()
+                result.pop("additionalProperties", None)
+                return result
+            return value
+
+        declarations = [
+            {
+                "name": spec["name"],
+                "description": spec["description"],
+                "parameters": gemini_schema(copy.deepcopy(spec["parameters"])),
+            }
+            for spec in self._workspace_tool_specs()
+        ]
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
+        contents: list[dict[str, Any]] = [{"role": "user", "parts": [{"text": dynamic_prompt}]}]
+        prompt_tokens = cached_tokens = completion_tokens = 0
+        files_modified: list[str] = []
+        final_text = ""
+
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            for _ in range(12):
+                payload = {
+                    "systemInstruction": {"parts": [{"text": system_prefix}]},
+                    "tools": [{"functionDeclarations": declarations}],
+                    "contents": contents,
+                }
+                resp = await client.post(url, json=payload, headers=headers)
+                if resp.status_code >= 400:
+                    return DriverResult(
+                        agent_id, provider, "api_key", model, model,
+                        f"Gemini HTTP {resp.status_code}: {resp.text[:300]}",
+                        success=False,
+                        rate_limited=(resp.status_code == 429),
+                    )
+                data = resp.json()
+                usage = data.get("usageMetadata") or {}
+                prompt_tokens += int(usage.get("promptTokenCount", 0) or 0)
+                cached_tokens += int(usage.get("cachedContentTokenCount", 0) or 0)
+                completion_tokens += int(usage.get("candidatesTokenCount", 0) or 0)
+                candidates = data.get("candidates") or []
+                if not candidates:
+                    return DriverResult(
+                        agent_id, provider, "api_key", model, model,
+                        "Gemini returned no candidates.",
+                        files_modified=files_modified,
+                        prompt_tokens=prompt_tokens,
+                        cached_tokens=cached_tokens,
+                        completion_tokens=completion_tokens,
+                        success=False,
+                    )
+                model_content = candidates[0].get("content") or {"role": "model", "parts": []}
+                contents.append(model_content)
+                parts = model_content.get("parts") or []
+                final_text += "".join(part.get("text", "") for part in parts if isinstance(part, dict))
+                calls = [part["functionCall"] for part in parts if isinstance(part, dict) and "functionCall" in part]
+                if not calls:
+                    return DriverResult(
+                        agent_id, provider, "api_key", model, model, final_text,
+                        files_modified=files_modified,
+                        prompt_tokens=prompt_tokens,
+                        cached_tokens=cached_tokens,
+                        completion_tokens=completion_tokens,
+                        success=bool(final_text.strip()),
+                    )
+
+                responses = []
+                for call in calls:
+                    name = call.get("name", "")
+                    result = workspace.invoke(name, call.get("args") or {})
+                    if name == "write_file" and result.get("ok"):
+                        files_modified.append(result["path"])
+                    responses.append({"functionResponse": {"name": name, "response": result}})
+                contents.append({"role": "user", "parts": responses})
+
+        return DriverResult(
+            agent_id, provider, "api_key", model, model,
+            final_text or "API tool-call limit reached before a final response.",
+            files_modified=files_modified,
+            prompt_tokens=prompt_tokens,
+            cached_tokens=cached_tokens,
+            completion_tokens=completion_tokens,
+            success=False,
+        )

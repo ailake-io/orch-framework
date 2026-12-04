@@ -1,17 +1,90 @@
-# orch — Multi-Provider AI Development Orchestrator
+# orch
 
-Framework em Python para orquestrar **Claude**, **Gemini**, **Codex/OpenAI** e **OpenRouter** em paralelo no mesmo repositório com:
+Orquestrador local de tarefas de desenvolvimento com provedores de IA, Git Worktrees, histórico SQLite e uma interface Textual.
 
-- **Isolamento físico via Git Worktrees** (`.orch/worktrees/<agente>`) e autoria nativa por modelo (`GIT_AUTHOR_*` + Git Trailers).
-- **Drivers híbridos**: reutiliza assinaturas locais via CLI headless (`claude -p`, `gemini -p`, `codex exec`) ou chaves de API (`OPENROUTER_API_KEY`, SDKs diretos) com transbordo automático em caso de *rate limit*.
-- **Blackboard compartilhado via MCP** + **SQLite WAL** com locks por arquivo e cursor delta (`last_seen_event_id`).
-- **Histórico granular por modelo** (`orch history --by-model` e `orch history --export md`).
-- **TUI unificada em Textual** para acompanhar agentes, contratos, diffs e histórico em um único terminal.
+## Instalação
 
-## Instalação Rápida
+Requer Python 3.11+ e Git. No repositório do projeto:
 
 ```bash
-pip install -e ".[all]"
+python -m venv .venv
+. .venv/bin/activate
+pip install -e ".[all,dev]"
+orch doctor
 orch init
-orch "Implementar API de pagamentos e tela de checkout"
+```
+
+Para usar somente o CLI headless, sem instalar Textual, use `pip install -e ".[dev]"`. A dependência da TUI é opcional (`pip install -e ".[tui,dev]"`).
+
+Configure em `agents.yaml` os provedores que pretende usar e as respectivas credenciais no ambiente. `orch doctor` mostra CLIs e variáveis de API detectadas. O projeto precisa ter ao menos um commit Git antes de executar tarefas, pois cada agente recebe um worktree baseado nesse commit.
+
+## Executar uma tarefa
+
+```bash
+orch "Corrigir a validação do endpoint de cadastro"
+```
+
+O comando abre a TUI. Também é possível executar uma tarefa sem interface, útil para jobs locais e CI:
+
+```bash
+orch run --headless "Corrigir a validação do endpoint de cadastro"
+```
+
+O modo headless requer um prompt e termina com código diferente de zero se algum agente falhar. A TUI mostra o status dos agentes, erros, histórico e diffs. Selecione um agente em `MERGE_READY` e use `Ctrl+M` para integrar a branch depois que o Merge Gate passar.
+
+`deployment.worktree_pool_size` limita quantos agentes podem executar ao mesmo tempo. Uma nova tarefa para um agente que já está ativo é recusada e registrada, evitando que duas execuções alterem o mesmo worktree.
+
+Se o Merge Gate falhar, o branch é preservado. Corrija e faça commit das mudanças no worktree do agente; depois use `/gate <agente>` para repetir as verificações e `/merge <agente>` para integrar. Para pedir ao agente que continue explicitamente nesse branch, use `@<agente> <instrução>`. Uma nova tarefa normal não redefine branches ainda não integrados nem worktrees com alterações locais, para não descartar trabalho pendente.
+
+## Provedores e permissões
+
+Para autenticação por API, os agentes recebem ferramentas limitadas a listar, ler e escrever arquivos no próprio worktree. O jail bloqueia caminhos externos, metadados Git/Orch e arquivos de credenciais, e o redator remove segredos detectados antes de enviar conteúdo lido ao provedor. Essas ferramentas de API não executam comandos de shell; os comandos de qualidade são definidos pelo operador em `merge_gate.commands`.
+
+Para autenticação por CLI, o `orch` envia apenas um ambiente reduzido ao processo filho. Claude recebe somente ferramentas de arquivo e não carrega MCPs/hooks/plugins do usuário nessa sessão; Gemini usa `auto_edit` e ativa o [sandbox nativo](https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/sandbox.md) quando encontra Docker; Codex usa `workspace-write` com aprovação `on-request` ([detalhes](https://developers.openai.com/pt-BR/docs/sandboxing)). `security.gemini_cli_sandbox` aceita `auto` (padrão), `required` ou `disabled`. No modo `auto`, se Docker não estiver disponível, Gemini fica apenas com as confirmações nativas da CLI; use `required` para falhar fechado. A jail de caminhos do `orch` é aplicada às ferramentas de API; o isolamento das CLIs depende das permissões nativas de cada ferramenta e não equivale a um sandbox comum do sistema operacional. Os comandos bloqueados também são verificados nos comandos configurados para o Merge Gate. As CLIs podem ter diferenças de versão e plataforma; use `orch doctor` para conferir a instalação.
+
+## Merge Gate
+
+Antes de marcar uma branch como pronta e novamente antes do merge, o `orch` executa `git diff --check` e cada comando configurado, na pasta do agente. Os comandos são listas de argumentos e não passam por um shell. `orch init` sugere verificações Python, Node, Go e Rust quando reconhece esses projetos.
+
+Exemplo em `agents.yaml`:
+
+```yaml
+merge_gate:
+  commands:
+    - ["python", "-m", "pytest", "-q"]
+    - ["ruff", "check", "."]
+  timeout_seconds: 600
+```
+
+Os comandos configurados devem ser confiáveis, pois são executados sobre o código do worktree. `security.require_merge_gate: true` bloqueia integração quando uma verificação falha ou não há comandos configurados.
+
+## Docker
+
+O container é um executor de tarefa única, não um daemon. Por padrão, o Compose fixa todos os agentes no OpenRouter; defina `OPENROUTER_API_KEY` e `ORCH_PROMPT`. Para outro provedor, defina `ORCH_PINNED_PROVIDER` (`claude`, `gemini` ou `codex`) e a chave correspondente. Use `ORCH_PINNED_PROVIDER=multi` para usar as rotas de `agents.yaml` e fornecer todas as respectivas chaves.
+
+```bash
+export ORCH_PROMPT="Corrigir a validação do endpoint de cadastro"
+export ORCH_UID="$(id -u)" ORCH_GID="$(id -g)"
+docker compose -f deploy/docker-compose.yml run --rm orch-worker
+```
+
+O serviço não publica a porta MCP no host; as ferramentas MCP, quando usadas, ficam dentro do container.
+
+## Verificação local
+
+Com as dependências de desenvolvimento instaladas, rode:
+
+```bash
+ruff check orch tests
+pytest
+```
+
+O Merge Gate configurado em `agents.yaml` também executa compilação, Ruff e pytest. O workflow do GitHub roda essas verificações em Python 3.11–3.15 e valida a imagem e o executor headless do Compose.
+
+## Histórico
+
+```bash
+orch history
+orch history --by-model
+orch history --export md
 ```

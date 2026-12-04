@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
 
 from orch.ast_compressor import RepoMapExtractor
 from orch.config import OrchConfig, RoleTarget
@@ -14,6 +14,8 @@ from orch.mcp_server import SharedMCPServer
 from orch.storage import BlackboardStore, HistoryRecord
 from orch.worktree_manager import WorktreeManager
 
+logger = logging.getLogger(__name__)
+
 
 @dataclass
 class TaskNode:
@@ -21,7 +23,7 @@ class TaskNode:
     agent_id: str
     role: str
     objective: str
-    status: str = "IDLE"          # IDLE | WORKING | LOCK_WAIT | ESCALATING | MERGE_READY | MERGED | ERROR
+    status: str = "IDLE"          # IDLE | PAUSED | QUEUED | WORKING | LOCK_WAIT | ESCALATING | MERGE_READY | MERGED | ERROR
     provider: str = ""
     model: str = ""
     auth_mode: str = ""
@@ -32,6 +34,8 @@ class TaskNode:
     last_seen_event_id: int = 0
     paused: bool = False
     inbox: list[str] = field(default_factory=list)
+    last_error: str = ""
+    gate_failed: bool = False
 
 
 class OrchestratorEngine:
@@ -42,7 +46,13 @@ class OrchestratorEngine:
         self.config = config
         self.session_id = f"sess-{uuid.uuid4().hex[:8]}"
         self.store = BlackboardStore(self.repo_root / config.deployment.db_path)
-        self.wt_manager = WorktreeManager(self.repo_root, pool_size=config.deployment.worktree_pool_size)
+        self.wt_manager = WorktreeManager(
+            self.repo_root,
+            pool_size=config.deployment.worktree_pool_size,
+            merge_gate=config.merge_gate,
+            require_merge_gate=config.security.require_merge_gate,
+            blocked_commands=config.security.blocked_commands,
+        )
         self.mcp = SharedMCPServer(
             store=self.store,
             repo_root=self.repo_root,
@@ -52,6 +62,8 @@ class OrchestratorEngine:
         self.driver = HybridAgentDriver(config=self.config, mcp_server=self.mcp)
         self.repo_mapper = RepoMapExtractor()
         self.agents: dict[str, TaskNode] = {}
+        self._active_agents: set[str] = set()
+        self._worktree_semaphore = asyncio.Semaphore(max(1, config.deployment.worktree_pool_size))
         self._init_default_agents()
 
     def _init_default_agents(self) -> None:
@@ -89,14 +101,30 @@ class OrchestratorEngine:
             f"You are agent '{agent.agent_id}' (role: {agent.role}) inside the orch multi-AI framework.\n"
             f"RULES:\n"
             f"1. Work strictly inside your isolated Git Worktree.\n"
-            f"2. Before editing shared files, call acquire_lock via MCP ({self.mcp.url}).\n"
-            f"3. Publish API schemas, interfaces, or data contracts via publish_contract so peer models stay aligned.\n"
-            f"4. Never output secrets or credentials.\n\n"
+            f"2. Use available file tools to inspect and edit the worktree.\n"
+            f"3. Never read or output secrets or credentials.\n\n"
             f"=== REPOSITORY AST MAP ===\n{repo_map}"
         )
 
-    async def dispatch_prompt(self, user_prompt: str) -> None:
-        repo_map = self.repo_mapper.build_repo_map(self.repo_root)
+    async def dispatch_prompt(self, user_prompt: str) -> list[str]:
+        try:
+            repo_map = self.repo_mapper.build_repo_map(self.repo_root)
+        except Exception as exc:
+            message = f"Unable to build repository map: {type(exc).__name__}: {exc}"
+            for node in self.agents.values():
+                node.status = "ERROR"
+                node.last_error = message
+            try:
+                self.store.publish_event(
+                    agent_id="orchestrator",
+                    provider="system",
+                    model="system",
+                    event_type="dispatch_failed",
+                    payload={"error": message},
+                )
+            except Exception:
+                logger.exception("Could not publish task-dispatch failure")
+            return [f"{node.agent_id}: {message}" for node in self.agents.values()]
 
         # Publish initial shared task envelope to Blackboard
         self.store.publish_event(
@@ -120,10 +148,29 @@ class OrchestratorEngine:
 
         tasks = []
         for agent_id, node in self.agents.items():
-            node.objective = role_instructions.get(agent_id, user_prompt)
-            tasks.append(asyncio.create_task(self.run_agent_turn(node, repo_map)))
+            objective = role_instructions.get(agent_id, user_prompt)
+            tasks.append(asyncio.create_task(self.run_agent_turn(node, repo_map, objective=objective)))
 
-        await asyncio.gather(*tasks, return_exceptions=True)
+        outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+        failures: list[str] = []
+        for node, outcome in zip(self.agents.values(), outcomes):
+            if isinstance(outcome, BaseException):
+                node.status = "ERROR"
+                node.last_error = f"{type(outcome).__name__}: {outcome}"
+                try:
+                    self.store.publish_event(
+                        agent_id=node.agent_id,
+                        provider=node.provider,
+                        model=node.model,
+                        event_type="turn_failed",
+                        payload={"error": node.last_error},
+                    )
+                except Exception:
+                    logger.exception("Could not publish failure event for agent %s", node.agent_id)
+                failures.append(f"{node.agent_id}: {node.last_error}")
+            elif outcome:
+                failures.append(f"{node.agent_id}: {outcome}")
+        return failures
 
     async def run_agent_turn(
         self,
@@ -131,10 +178,79 @@ class OrchestratorEngine:
         repo_map: str | None = None,
         extra_instruction: str | None = None,
         continue_session: bool = False,
-    ) -> None:
-        while node.paused:
-            await asyncio.sleep(0.3)
+        objective: str | None = None,
+    ) -> str | None:
+        # Reserve synchronously before the first await. Multiple TUI commands or
+        # dispatches in one event loop cannot enter the same mutable worktree.
+        if node.agent_id in self._active_agents:
+            reason = "Agent already has an active task; retry after it finishes."
+            try:
+                self.store.publish_event(
+                    agent_id=node.agent_id,
+                    provider=node.provider,
+                    model=node.model,
+                    event_type="turn_rejected",
+                    payload={"error": reason},
+                )
+            except Exception:
+                logger.exception("Could not publish busy-agent rejection for %s", node.agent_id)
+            return reason
 
+        self._active_agents.add(node.agent_id)
+        try:
+            while node.paused:
+                node.status = "PAUSED"
+                await asyncio.sleep(0.3)
+            node.status = "QUEUED"
+            async with self._worktree_semaphore:
+                await self._run_agent_turn_impl(node, repo_map, extra_instruction, continue_session, objective)
+        except Exception as exc:
+            message = f"{type(exc).__name__}: {exc}"
+            node.status = "ERROR"
+            node.last_error = message
+            try:
+                self.store.publish_event(
+                    agent_id=node.agent_id,
+                    provider=node.provider,
+                    model=node.model,
+                    event_type="turn_failed",
+                    payload={"error": message},
+                )
+                self.store.record_history(
+                    HistoryRecord(
+                        session_id=self.session_id,
+                        task_id=node.task_id,
+                        agent_id=node.agent_id,
+                        role=node.role,
+                        provider=node.provider or "unknown",
+                        auth_mode=node.auth_mode or "unknown",
+                        requested_model=node.model or "unknown",
+                        routed_model=node.model or "unknown",
+                        action_type="agent_execution_error",
+                        summary=message[:500],
+                        status="failed",
+                    )
+                )
+            except Exception:
+                # Preserve the original failure and visible agent state if the ledger is unavailable.
+                logger.exception("Could not persist failure for agent %s", node.agent_id)
+            return message
+        finally:
+            self._active_agents.discard(node.agent_id)
+        return node.last_error if node.status == "ERROR" else None
+
+    async def _run_agent_turn_impl(
+        self,
+        node: TaskNode,
+        repo_map: str | None = None,
+        extra_instruction: str | None = None,
+        continue_session: bool = False,
+        objective: str | None = None,
+    ) -> None:
+        if objective is not None:
+            node.objective = objective
+        node.last_error = ""
+        node.gate_failed = False
         role_target: RoleTarget = self.config.routing_policy.roles.get(
             node.role, RoleTarget(provider=node.provider, tier="balanced")
         )
@@ -142,6 +258,7 @@ class OrchestratorEngine:
         model = self.config.resolve_model(provider, role_target.tier, role_target.model_override)
         node.provider = provider
         node.model = model
+        node.auth_mode = self.config.providers[provider].auth if provider in self.config.providers else "api_key"
         node.status = "WORKING"
 
         slot = await self.wt_manager.provision_slot(
@@ -151,6 +268,7 @@ class OrchestratorEngine:
             routed_model=model,
             task_id=node.task_id,
             mcp_url=self.mcp.url,
+            resume_existing=continue_session,
         )
         node.branch = slot.branch
 
@@ -207,9 +325,21 @@ class OrchestratorEngine:
             task_id=node.task_id,
         )
 
+        if result.success:
+            gate_ok, gate_message = await self.wt_manager.run_quality_checks(slot.branch)
+        else:
+            gate_ok, gate_message = False, "Skipped because agent execution failed"
+        if result.success and not gate_ok:
+            result.success = False
+            result.output_text = f"{result.output_text}\n\nMerge Gate failed:\n{gate_message}".strip()
+            node.last_error = gate_message
+            node.gate_failed = True
+
         node.tokens_total += result.prompt_tokens + result.completion_tokens
         node.cached_tokens += result.cached_tokens
         node.cost_usd += result.cost_usd
+        if not result.success and not node.last_error:
+            node.last_error = result.output_text[:500] or "Provider returned an unsuccessful result"
         node.status = "MERGE_READY" if result.success else "ERROR"
 
         summary_snippet = result.output_text[:280].replace("\n", " ")
@@ -218,7 +348,7 @@ class OrchestratorEngine:
             provider=result.provider,
             model=result.routed_model,
             event_type="turn_completed" if result.success else "turn_failed",
-            payload={"summary": summary_snippet, "diff_stat": diff_stat},
+            payload={"summary": summary_snippet, "diff_stat": diff_stat, "merge_gate": gate_message},
         )
 
         self.store.record_history(

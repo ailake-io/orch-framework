@@ -1,0 +1,71 @@
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from types import SimpleNamespace
+
+import orch.drivers as drivers_module
+from orch.config import OrchConfig, ProviderConfig, SecurityConfig, load_config
+from orch.drivers import HybridAgentDriver
+
+
+def make_driver(mode: str) -> HybridAgentDriver:
+    config = OrchConfig(
+        providers={"gemini": ProviderConfig(auth="cli_login", binary="gemini")},
+        security=SecurityConfig(gemini_cli_sandbox=mode),
+    )
+    return HybridAgentDriver(config, SimpleNamespace(store=None))
+
+
+def test_gemini_auto_mode_uses_docker_sandbox_when_available(monkeypatch, tmp_path: Path) -> None:
+    captured: dict[str, object] = {}
+
+    class Process:
+        returncode = 0
+
+        async def communicate(self):
+            return b'{"result":"done"}\n', b""
+
+    async def spawn(*args, **kwargs):
+        captured["args"] = args
+        captured["kwargs"] = kwargs
+        return Process()
+
+    monkeypatch.setattr(drivers_module.shutil, "which", lambda _name: "/usr/bin/available")
+    monkeypatch.setattr(drivers_module.asyncio, "create_subprocess_exec", spawn)
+    result = asyncio.run(
+        make_driver("auto")._run_cli_headless(
+            "agent-a", "gemini", "cli_login", "gemini-test", "task", tmp_path, False
+        )
+    )
+
+    assert result.success
+    assert "--sandbox" in captured["args"]
+    env = captured["kwargs"]["env"]
+    assert "OPENAI_API_KEY" not in env
+    assert "ANTHROPIC_API_KEY" not in env
+
+
+def test_required_gemini_sandbox_fails_closed_without_docker(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(drivers_module.shutil, "which", lambda _name: None)
+    result = asyncio.run(
+        make_driver("required")._run_cli_headless(
+            "agent-a", "gemini", "cli_login", "gemini-test", "task", tmp_path, False
+        )
+    )
+
+    assert not result.success
+    assert "sandbox is required" in result.output_text
+
+
+def test_config_can_pin_all_agents_to_one_provider(monkeypatch, tmp_path: Path) -> None:
+    (tmp_path / "agents.yaml").write_text(
+        "providers:\n  openrouter:\n    auth: api_key\n  gemini:\n    auth: cli_login\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("ORCH_FORCE_API_AUTH", raising=False)
+    monkeypatch.setenv("ORCH_PINNED_PROVIDER", "openrouter")
+
+    config = load_config(tmp_path)
+    assert config.pinned_provider == "openrouter"
+

@@ -3,6 +3,8 @@
 **Versão:** 1.1.0  
 **Escopo:** Orquestração multi-provedor (Claude, Gemini, Codex/OpenAI, OpenRouter) com isolamento via Git Worktrees, compartilhamento de contexto via MCP/Blackboard, auditoria e histórico completo por modelo, segurança multicamadas e suporte multi-ambiente (Máquinas de Usuário, Servidores Linux e Nuvem).
 
+> Esta especificação descreve a arquitetura-alvo. O uso atualmente implementado e suas limitações estão documentados no README; não assuma que todos os componentes descritos aqui já existem.
+
 ---
 
 ## 1. Visão Geral e Objetivos
@@ -97,7 +99,7 @@ O **`orch`** é um plano de controle (*control plane*) para desenvolvimento assi
 
 ### 3.5. Merge Gate e Sincronização Seletiva
 * Nenhuma IA realiza merge direto na branch principal.
-* Ao concluir uma subtarefa, a branch passa pelo **Merge Gate**: execução automatizada de linter, suíte de testes e validação de contratos.
+* Ao concluir uma subtarefa, a branch passa pelo **Merge Gate**: `git diff --check` e os comandos configurados pelo operador em `merge_gate.commands`. Os comandos são listas de argumentos, sem shell, executadas no worktree isolado com timeout. O merge roda as verificações novamente.
 * Apenas quando um merge altera contratos compartilhados, o orquestrador emite um evento `sync_required` direcionado aos worktrees dependentes para executarem `git rebase` controlado.
 
 ---
@@ -249,10 +251,10 @@ routing:
 
 ## 7. Segurança Multicamadas (*Defense-in-Depth*)
 
-1. **Path-Jail por Worktree:** Restrição rigorosa de sistema de arquivos garantindo que cada worker leia e escreva exclusivamente dentro de `.orch/worktrees/<slot>`. Acesso a diretórios sensíveis (`~/.ssh`, `~/.aws`, outros worktrees e `.git` interno) é bloqueado em nível de processo.
-2. **Secret Redactor:** Middleware de inspeção via Regex e análise de entropia que mascara chaves de API, tokens Bearer, senhas e variáveis de `.env` antes que qualquer log, histórico, diff ou contrato seja gravado no Blackboard ou enviado a provedores externos.
-3. **Firewall de Shell:** Lista de permissão (*allowlist*) para comandos de build, teste e Git. Comandos destrutivos (`rm -rf`, `git push --force`, `curl | sh`) são bloqueados automaticamente ou pausam o worker aguardando aprovação explícita do operador.
-4. **Isolamento de Credenciais por Subprocesso:** Cada driver recebe apenas as variáveis de ambiente estritamente necessárias para o seu provedor (ex.: o worker Gemini não recebe `OPENAI_API_KEY` nem tokens do Claude).
+1. **Path-Jail nas ferramentas de API:** As ferramentas de leitura e escrita validam caminhos dentro do worktree e bloqueiam metadados Git/Orch e arquivos de credenciais. O modo API não recebe ferramenta de shell.
+2. **Secret Redactor:** Conteúdo lido pelas ferramentas de API passa pelo redator antes de ser enviado ao provedor. Eventos e resumos do Blackboard/histórico também passam pelo redator. Isso não substitui um sandbox do sistema operacional.
+3. **Permissões das CLIs:** O Claude CLI recebe apenas ferramentas de arquivo, o Gemini CLI usa `auto_edit` e o Codex CLI usa `workspace-write` com aprovação `on-request`. Esses controles pertencem a cada CLI e variam com a versão/plataforma.
+4. **Isolamento de Credenciais por Subprocesso:** Processos CLI e comandos do Merge Gate recebem uma lista reduzida de variáveis de ambiente; credenciais de API de outros provedores não são herdadas.
 
 ---
 
@@ -262,14 +264,14 @@ O framework separa o **Plano de Controle** (Orquestrador, Blackboard, Locks e Hi
 
 ### 8.1. Máquina Local do Usuário (Desktop / Notebook)
 * **Caso de uso:** Desenvolvimento interativo diário aproveitando assinaturas pessoais já logadas (`claude`, `gemini`, `codex`) combinadas com OpenRouter.
-* **Arquitetura:** Processo único em Python rodando a **TUI (Textual)** no terminal principal.
+* **Arquitetura:** Processo único em Python rodando a **TUI (Textual)** no terminal principal. `orch run --headless` executa uma tarefa e encerra; não é um daemon.
 * **Persistência & Transporte:** SQLite local em modo `WAL` (`.orch/state.db`) e servidor MCP via `stdio` ou `http://127.0.0.1:8765`.
 * **Sandbox:** Processos filhos isolados via `sandbox-exec` (macOS), `bubblewrap` / `bwrap` (Linux) ou restrição de diretório de trabalho (Windows/WSL2).
 * **UX:** Comandos rápidos `orch init`, `orch "tarefa"` e `orch history`, com monitoramento em tempo real e aprovação manual do *Merge Gate*.
 
 ### 8.2. Servidores Dedicados / VPS Linux (Bare-Metal ou VM)
 * **Caso de uso:** Execução contínua em máquinas remotas potentes (SSH), times compartilhando uma estação de build ou tarefas longas em background.
-* **Arquitetura:** O Orquestrador roda como um daemon (`systemd` ou `tmux` persistente) expondo o servidor MCP via **HTTP/SSE local** e uma interface **TUI anexável** (`orch attach`) ou painel Web leve opcional.
+* **Arquitetura-alvo:** daemon (`systemd` ou `tmux`) expondo MCP autenticado e uma interface anexável. O servidor persistente, `orch attach` e painel Web são itens futuros; o comando headless atual é de tarefa única.
 * **Autenticação:**
   * Preferência por chaves de API/OpenRouter via cofre de segredos ou variáveis de ambiente (`systemd EnvironmentFile`).
   * Para uso de contas CLI em servidor headless, realiza-se o login OAuth uma única vez via *device code* / encaminhamento de porta SSH, armazenando os tokens em diretório protegido por usuário UNIX (`chmod 700`).

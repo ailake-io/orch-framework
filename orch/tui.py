@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 from datetime import datetime
 from typing import Any
 
@@ -65,7 +64,7 @@ class OrchTUI(App):
                 yield Static("Diff & Git Trailers Inspector (Ctrl+M to Merge)", id="diff-header")
                 yield RichLog(id="diff-view", highlight=True, markup=False)
         yield Input(
-            placeholder="Command: /task <prompt> | @<agent> <msg> | /model <agent> <model> | /switch <agent> <prov> <model> | /merge <agent>",
+            placeholder="Command: /task <prompt> | @<agent> <msg> | /gate <agent> | /merge <agent>",
             id="command-input",
         )
         yield Footer()
@@ -121,8 +120,10 @@ class OrchTUI(App):
                         f"([cyan]{agent}[/cyan]): {evt.get('summary')} (${evt.get('cost_usd', 0.0):.4f})"
                     )
                 else:
-                    detail = evt.get("payload") or evt.get("file_path") or ""
-                    bb.write(f"[dim]{ts}[/dim] [bold yellow]{etype}[/bold yellow] ([cyan]{agent}[/cyan]): {detail}")
+                    payload = evt.get("payload") or {}
+                    detail = payload.get("error") or payload.get("summary") or payload or evt.get("file_path") or ""
+                    color = "red" if etype in {"turn_failed", "dispatch_failed", "turn_rejected"} else "yellow"
+                    bb.write(f"[dim]{ts}[/dim] [bold {color}]{etype}[/bold {color}] ([cyan]{agent}[/cyan]): {detail}")
                 self._refresh_agents_table()
         finally:
             self.engine.store.unsubscribe(q)
@@ -148,12 +149,44 @@ class OrchTUI(App):
         if not node:
             return
         bb = self.query_one("#blackboard-log", RichLog)
+        if node.status != "MERGE_READY":
+            bb.write(f"[bold red]Merge blocked for {node.branch}:[/bold red] status is {node.status}, expected MERGE_READY")
+            return
         ok, msg = await self.engine.wt_manager.merge_branch(node.branch)
         if ok:
             node.status = "MERGED"
             bb.write(f"[bold green]Merge Gate passed for {node.branch}:[/bold green] {msg}")
         else:
             bb.write(f"[bold red]Merge Gate conflict on {node.branch}:[/bold red] {msg}")
+        self._refresh_agents_table()
+
+    async def action_run_gate(self, agent_id: str) -> None:
+        node = self.engine.agents.get(agent_id)
+        bb = self.query_one("#blackboard-log", RichLog)
+        if not node:
+            bb.write(f"[red]Unknown agent '{agent_id}'[/red]")
+            return
+        if node.status in {"WORKING", "QUEUED", "PAUSED", "ESCALATING"}:
+            bb.write(f"[red]Cannot run Merge Gate while {agent_id} is {node.status}[/red]")
+            return
+        if not node.gate_failed:
+            bb.write(f"[yellow]No failed Merge Gate to retry for {agent_id}[/yellow]")
+            return
+
+        passed, detail = await self.engine.wt_manager.run_quality_checks(node.branch)
+        node.gate_failed = not passed
+        node.status = "MERGE_READY" if passed else "ERROR"
+        node.last_error = "" if passed else detail
+        event_type = "merge_gate_passed" if passed else "merge_gate_failed"
+        self.engine.store.publish_event(
+            agent_id=node.agent_id,
+            provider=node.provider,
+            model=node.model,
+            event_type=event_type,
+            payload={"summary": detail, **({"error": detail} if not passed else {})},
+        )
+        color = "green" if passed else "red"
+        bb.write(f"[bold {color}]{event_type} for {node.branch}:[/bold {color}] {detail}")
         self._refresh_agents_table()
 
     async def on_input_submitted(self, event: Input.Submitted) -> None:
@@ -227,6 +260,9 @@ class OrchTUI(App):
         elif raw.startswith("/merge "):
             self.selected_agent_id = raw.split(" ", 1)[1].strip()
             await self.action_merge_selected()
+
+        elif raw.startswith("/gate "):
+            await self.action_run_gate(raw.split(" ", 1)[1].strip())
 
         else:
             bb.write(f"[bold cyan]Task:[/bold cyan] {raw}")

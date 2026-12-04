@@ -77,6 +77,7 @@ security:
   enforce_path_jail: true
   redact_secrets: true
   require_merge_gate: true
+  gemini_cli_sandbox: auto  # auto | required | disabled; auto uses Docker when available
   blocked_commands:
     - "rm -rf /"
     - "rm -rf ~"
@@ -91,3 +92,10 @@ history:
   enabled: true
   track_diffs: true
   retention_days: 90
+
+merge_gate:
+  commands:
+    - [python, -m, compileall, -q, orch, tests]
+    - [ruff, check, orch, tests]
+    - [pytest, -q]
+  timeout_seconds: 600

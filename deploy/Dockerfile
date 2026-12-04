@@ -6,9 +6,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /workspace
 COPY pyproject.toml README.md agents.yaml ./
 COPY orch ./orch
+COPY tests ./tests
 
-RUN pip install --no-cache-dir -e ".[all]"
+RUN pip install --no-cache-dir -e ".[dev]"
+RUN groupadd --gid 1000 orch && useradd --uid 1000 --gid 1000 --create-home --shell /usr/sbin/nologin orch \
+    && chown -R orch:orch /workspace
 
-EXPOSE 8765
+USER orch
+
 ENTRYPOINT ["orch"]
 CMD ["run", "--headless"]
