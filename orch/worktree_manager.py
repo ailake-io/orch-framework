@@ -121,6 +121,8 @@ class WorktreeManager:
                 raise RuntimeError(f"Unable to inspect agent branch '{branch_name}': {branch_err}")
             if not preserve_unmerged_branch:
                 code, out, err = await self._git("checkout", "-B", branch_name, base_branch, cwd=resolved_wt_path)
+            else:
+                code, out, err = 0, "", ""
         if code != 0:
             raise RuntimeError(f"Unable to provision worktree '{wt_path}': {err or out}")
 

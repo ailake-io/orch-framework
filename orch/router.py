@@ -6,7 +6,6 @@ import logging
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
 
 from orch.ast_compressor import RepoMapExtractor
 from orch.config import OrchConfig, RoleTarget

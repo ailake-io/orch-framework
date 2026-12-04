@@ -1,0 +1,68 @@
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+from orch.config import DeploymentConfig, OrchConfig, ProviderConfig, RoleTarget, RoutingPolicy
+from orch.router import OrchestratorEngine
+
+
+def make_engine(root: Path) -> OrchestratorEngine:
+    config = OrchConfig(
+        deployment=DeploymentConfig(worktree_pool_size=1, db_path=".orch/test-state.db"),
+        providers={"openrouter": ProviderConfig(auth="api_key")},
+        routing_policy=RoutingPolicy(
+            roles={
+                "alpha": RoleTarget(provider="openrouter"),
+                "beta": RoleTarget(provider="openrouter"),
+            }
+        ),
+    )
+    return OrchestratorEngine(root, config)
+
+
+def test_agent_runs_are_serialized_and_duplicate_turn_is_rejected(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        engine = make_engine(tmp_path)
+        alpha, beta = list(engine.agents.values())
+        alpha_entered = asyncio.Event()
+        beta_entered = asyncio.Event()
+        release_alpha = asyncio.Event()
+        active = 0
+        max_active = 0
+
+        async def fake_turn(
+            node,
+            repo_map=None,
+            extra_instruction=None,
+            continue_session=False,
+            objective=None,
+        ):
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            node.status = "WORKING"
+            if node is alpha:
+                alpha_entered.set()
+                await release_alpha.wait()
+            else:
+                beta_entered.set()
+            node.status = "MERGE_READY"
+            active -= 1
+
+        engine._run_agent_turn_impl = fake_turn
+        first = asyncio.create_task(engine.run_agent_turn(alpha))
+        second = asyncio.create_task(engine.run_agent_turn(beta))
+        await alpha_entered.wait()
+        duplicate = await engine.run_agent_turn(alpha)
+        assert duplicate and "already has an active task" in duplicate
+        await asyncio.sleep(0)
+        assert not beta_entered.is_set()
+
+        release_alpha.set()
+        assert await asyncio.gather(first, second) == [None, None]
+        assert beta_entered.is_set()
+        assert max_active == 1
+
+    asyncio.run(scenario())
+

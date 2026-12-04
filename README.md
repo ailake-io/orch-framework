@@ -9,12 +9,12 @@ Requer Python 3.11+ e Git. No repositório do projeto:
 ```bash
 python -m venv .venv
 . .venv/bin/activate
-pip install -e ".[all]"
+pip install -e ".[all,dev]"
 orch doctor
 orch init
 ```
 
-Para usar somente o CLI headless, sem instalar Textual, use `pip install -e .`. A dependência da TUI é opcional (`pip install -e ".[tui]"`).
+Para usar somente o CLI headless, sem instalar Textual, use `pip install -e ".[dev]"`. A dependência da TUI é opcional (`pip install -e ".[tui,dev]"`).
 
 Configure em `agents.yaml` os provedores que pretende usar e as respectivas credenciais no ambiente. `orch doctor` mostra CLIs e variáveis de API detectadas. O projeto precisa ter ao menos um commit Git antes de executar tarefas, pois cada agente recebe um worktree baseado nesse commit.
 
@@ -40,7 +40,7 @@ Se o Merge Gate falhar, o branch é preservado. Corrija e faça commit das mudan
 
 Para autenticação por API, os agentes recebem ferramentas limitadas a listar, ler e escrever arquivos no próprio worktree. O jail bloqueia caminhos externos, metadados Git/Orch e arquivos de credenciais, e o redator remove segredos detectados antes de enviar conteúdo lido ao provedor. Essas ferramentas de API não executam comandos de shell; os comandos de qualidade são definidos pelo operador em `merge_gate.commands`.
 
-Para autenticação por CLI, o `orch` envia apenas um ambiente reduzido ao processo filho. Claude recebe somente ferramentas de arquivo e não carrega MCPs/hooks/plugins do usuário nessa sessão; Gemini usa `auto_edit`; Codex usa `workspace-write` com aprovação `on-request`. A jail de caminhos é aplicada às ferramentas de API; o isolamento das CLIs depende das permissões nativas de cada ferramenta e não equivale a um sandbox do sistema operacional. Os comandos bloqueados também são verificados nos comandos configurados para o Merge Gate. As CLIs podem ter diferenças de versão e plataforma; use `orch doctor` para conferir a instalação.
+Para autenticação por CLI, o `orch` envia apenas um ambiente reduzido ao processo filho. Claude recebe somente ferramentas de arquivo e não carrega MCPs/hooks/plugins do usuário nessa sessão; Gemini usa `auto_edit` e ativa o [sandbox nativo](https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/sandbox.md) quando encontra Docker; Codex usa `workspace-write` com aprovação `on-request` ([detalhes](https://developers.openai.com/pt-BR/docs/sandboxing)). `security.gemini_cli_sandbox` aceita `auto` (padrão), `required` ou `disabled`. No modo `auto`, se Docker não estiver disponível, Gemini fica apenas com as confirmações nativas da CLI; use `required` para falhar fechado. A jail de caminhos do `orch` é aplicada às ferramentas de API; o isolamento das CLIs depende das permissões nativas de cada ferramenta e não equivale a um sandbox comum do sistema operacional. Os comandos bloqueados também são verificados nos comandos configurados para o Merge Gate. As CLIs podem ter diferenças de versão e plataforma; use `orch doctor` para conferir a instalação.
 
 ## Merge Gate
 
@@ -60,14 +60,26 @@ Os comandos configurados devem ser confiáveis, pois são executados sobre o có
 
 ## Docker
 
-O container é um executor de tarefa única, não um daemon. Defina `ORCH_PROMPT` e as variáveis de API necessárias no ambiente:
+O container é um executor de tarefa única, não um daemon. Por padrão, o Compose fixa todos os agentes no OpenRouter; defina `OPENROUTER_API_KEY` e `ORCH_PROMPT`. Para outro provedor, defina `ORCH_PINNED_PROVIDER` (`claude`, `gemini` ou `codex`) e a chave correspondente. Use `ORCH_PINNED_PROVIDER=multi` para usar as rotas de `agents.yaml` e fornecer todas as respectivas chaves.
 
 ```bash
 export ORCH_PROMPT="Corrigir a validação do endpoint de cadastro"
+export ORCH_UID="$(id -u)" ORCH_GID="$(id -g)"
 docker compose -f deploy/docker-compose.yml run --rm orch-worker
 ```
 
 O serviço não publica a porta MCP no host; as ferramentas MCP, quando usadas, ficam dentro do container.
+
+## Verificação local
+
+Com as dependências de desenvolvimento instaladas, rode:
+
+```bash
+ruff check orch tests
+pytest
+```
+
+O Merge Gate configurado em `agents.yaml` também executa compilação, Ruff e pytest. O workflow do GitHub roda essas verificações em Python 3.11–3.13 e valida a imagem e o executor headless do Compose.
 
 ## Histórico
 

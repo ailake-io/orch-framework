@@ -1,5 +1,6 @@
 services:
   orch-worker:
+    user: "${ORCH_UID:-1000}:${ORCH_GID:-1000}"
     build:
       context: ..
       dockerfile: deploy/Dockerfile
@@ -7,6 +8,7 @@ services:
       - ../:/workspace
     environment:
       - ORCH_FORCE_API_AUTH=api_key
+      - ORCH_PINNED_PROVIDER=${ORCH_PINNED_PROVIDER-openrouter}
       - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}

@@ -50,6 +50,7 @@ class SecurityConfig(BaseModel):
     enforce_path_jail: bool = True
     redact_secrets: bool = True
     require_merge_gate: bool = True
+    gemini_cli_sandbox: Literal["auto", "required", "disabled"] = "auto"
     blocked_commands: list[str] = Field(
         default_factory=lambda: [
             "rm -rf /",
@@ -161,6 +162,11 @@ def load_config(repo_root: Path) -> OrchConfig:
             raise ValueError("ORCH_FORCE_API_AUTH currently supports only 'api_key'")
         for provider in config.providers.values():
             provider.auth = "api_key"
+    pinned_provider = os.getenv("ORCH_PINNED_PROVIDER", "").strip()
+    if pinned_provider and pinned_provider.lower() != "multi":
+        if pinned_provider not in config.providers:
+            raise ValueError(f"ORCH_PINNED_PROVIDER '{pinned_provider}' is not configured in agents.yaml")
+        config.pinned_provider = pinned_provider
     return config
 
 

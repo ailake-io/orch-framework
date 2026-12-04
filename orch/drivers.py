@@ -177,6 +177,20 @@ class HybridAgentDriver:
                 env["ANTHROPIC_DEFAULT_SONNET_MODEL"] = model
         elif provider == "gemini":
             cmd = ["gemini", "-p", prompt, "-m", model, "--output-format", "stream-json", "--approval-mode", "auto_edit"]
+            sandbox_mode = self.config.security.gemini_cli_sandbox
+            docker_available = shutil.which("docker") is not None
+            if sandbox_mode == "required" and not docker_available:
+                return DriverResult(
+                    agent_id=agent_id,
+                    provider=provider,
+                    auth_mode=auth_mode,
+                    requested_model=model,
+                    routed_model=model,
+                    output_text="Gemini CLI sandbox is required but Docker was not found in PATH.",
+                    success=False,
+                )
+            if sandbox_mode == "required" or (sandbox_mode == "auto" and docker_available):
+                cmd.append("--sandbox")
         elif provider == "codex":
             cmd = [
                 "codex", "exec", prompt, "-m", model, "--json", "--sandbox", "workspace-write",
