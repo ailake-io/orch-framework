@@ -90,6 +90,7 @@ O **`orch`** é um plano de controle (*control plane*) para desenvolvimento assi
   * `publish_contract(topic, schema_or_summary)`: Publica interfaces (OpenAPI, tipos TypeScript, schemas Pydantic) para consumo imediato por outros agentes.
   * `fetch_delta_events(since_event_id)`: Retorna apenas as atualizações relevantes ocorridas desde o último turno daquele agente.
   * `read_peer_artifact(branch, file_path)`: Permite leitura segura (`git show branch:path`) de código produzido por outro agente sem tocar no próprio worktree.
+* **Lease de Worktree:** Antes de uma tarefa ou limpeza, o `orch` adquire um lease exclusivo para o agente. O SQLite local coordena processos e clones que compartilham a mesma conta e máquina; para hosts diferentes, `orch coordination serve` oferece leases por HTTP autenticado, com banco persistente, renovação periódica e expiração automática. O serviço só aceita HTTP em loopback; acesso por outras máquinas requer HTTPS.
 
 ### 3.4. Roteamento Inteligente e Economia de Tokens
 * **Triage Router:** Um modelo ultrarrápido classifica a demanda inicial, gera um grafo acíclico dirigido (DAG) e publica contratos iniciais (*speculative contracts*) para que Backend, Frontend e QA iniciem em paralelo no segundo zero.
@@ -253,8 +254,9 @@ routing:
 
 1. **Path-Jail nas ferramentas de API:** As ferramentas de leitura e escrita validam caminhos dentro do worktree e bloqueiam metadados Git/Orch e arquivos de credenciais. O modo API não recebe ferramenta de shell.
 2. **Secret Redactor:** Conteúdo lido pelas ferramentas de API passa pelo redator antes de ser enviado ao provedor. Eventos e resumos do Blackboard/histórico também passam pelo redator. Isso não substitui um sandbox do sistema operacional.
-3. **Permissões das CLIs:** O Claude CLI recebe apenas ferramentas de arquivo, o Gemini CLI usa `auto_edit` e o Codex CLI usa `workspace-write` com aprovação `on-request`. Esses controles pertencem a cada CLI e variam com a versão/plataforma.
+3. **Permissões das CLIs:** O Claude CLI recebe apenas ferramentas de arquivo, o Gemini CLI usa `auto_edit` com sandbox Docker obrigatório por padrão (`security.gemini_cli_sandbox: required`) e o Codex CLI usa `workspace-write` com aprovação `on-request`. Gemini pode usar `auto` para permitir fallback às confirmações nativas quando Docker não estiver disponível, ou `disabled` para desligar explicitamente o sandbox. Esses controles pertencem a cada CLI e variam com a versão/plataforma.
 4. **Isolamento de Credenciais por Subprocesso:** Processos CLI e comandos do Merge Gate recebem uma lista reduzida de variáveis de ambiente; credenciais de API de outros provedores não são herdadas.
+5. **Autenticação da Coordenação Remota:** O serviço de leases exige um token de pelo menos 32 caracteres, valida as chaves de repositório e limita a duração dos leases. Requisições de hosts remotos devem usar HTTPS; binds fora de loopback sem TLS são recusados.
 
 ---
 
@@ -265,7 +267,7 @@ O framework separa o **Plano de Controle** (Orquestrador, Blackboard, Locks e Hi
 ### 8.1. Máquina Local do Usuário (Desktop / Notebook)
 * **Caso de uso:** Desenvolvimento interativo diário aproveitando assinaturas pessoais já logadas (`claude`, `gemini`, `codex`) combinadas com OpenRouter.
 * **Arquitetura:** Processo único em Python rodando a **TUI (Textual)** no terminal principal. `orch run --headless` executa uma tarefa e encerra; não é um daemon.
-* **Persistência & Transporte:** SQLite local em modo `WAL` (`.orch/state.db`) e servidor MCP via `stdio` ou `http://127.0.0.1:8765`.
+* **Persistência & Transporte:** Blackboard/histórico em SQLite no estado local do projeto e leases em SQLite do usuário. A coordenação local de processos não precisa de servidor; `orch coordination serve` pode ser iniciado em `127.0.0.1` para testar o transporte HTTP autenticado entre clientes no mesmo host.
 * **Sandbox:** Processos filhos isolados via `sandbox-exec` (macOS), `bubblewrap` / `bwrap` (Linux) ou restrição de diretório de trabalho (Windows/WSL2).
 * **UX:** Comandos rápidos `orch init`, `orch "tarefa"` e `orch history`, com monitoramento em tempo real e aprovação manual do *Merge Gate*.
 
