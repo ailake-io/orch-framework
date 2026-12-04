@@ -121,8 +121,10 @@ class OrchTUI(App):
                         f"([cyan]{agent}[/cyan]): {evt.get('summary')} (${evt.get('cost_usd', 0.0):.4f})"
                     )
                 else:
-                    detail = evt.get("payload") or evt.get("file_path") or ""
-                    bb.write(f"[dim]{ts}[/dim] [bold yellow]{etype}[/bold yellow] ([cyan]{agent}[/cyan]): {detail}")
+                    payload = evt.get("payload") or {}
+                    detail = payload.get("error") or payload.get("summary") or payload or evt.get("file_path") or ""
+                    color = "red" if etype in {"turn_failed", "dispatch_failed"} else "yellow"
+                    bb.write(f"[dim]{ts}[/dim] [bold {color}]{etype}[/bold {color}] ([cyan]{agent}[/cyan]): {detail}")
                 self._refresh_agents_table()
         finally:
             self.engine.store.unsubscribe(q)
@@ -148,6 +150,9 @@ class OrchTUI(App):
         if not node:
             return
         bb = self.query_one("#blackboard-log", RichLog)
+        if node.status != "MERGE_READY":
+            bb.write(f"[bold red]Merge blocked for {node.branch}:[/bold red] status is {node.status}, expected MERGE_READY")
+            return
         ok, msg = await self.engine.wt_manager.merge_branch(node.branch)
         if ok:
             node.status = "MERGED"

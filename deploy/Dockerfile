@@ -7,8 +7,7 @@ WORKDIR /workspace
 COPY pyproject.toml README.md agents.yaml ./
 COPY orch ./orch
 
-RUN pip install --no-cache-dir -e ".[all]"
+RUN pip install --no-cache-dir -e .
 
-EXPOSE 8765
 ENTRYPOINT ["orch"]
 CMD ["run", "--headless"]

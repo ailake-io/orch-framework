@@ -41,7 +41,7 @@ class BlackboardStore:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.redactor = redactor or SecretRedactor()
-        self._subscribers: list[asyncio.Queue[dict[str, Any]]] = []
+        self._subscribers: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]] = []
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
@@ -106,17 +106,24 @@ class BlackboardStore:
             )
 
     def subscribe(self) -> asyncio.Queue[dict[str, Any]]:
+        loop = asyncio.get_running_loop()
         q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-        self._subscribers.append(q)
+        self._subscribers.append((loop, q))
         return q
 
     def unsubscribe(self, q: asyncio.Queue[dict[str, Any]]) -> None:
-        if q in self._subscribers:
-            self._subscribers.remove(q)
+        self._subscribers = [(loop, queue) for loop, queue in self._subscribers if queue is not q]
+
+    @staticmethod
+    def _enqueue_notification(q: asyncio.Queue[dict[str, Any]], event: dict[str, Any]) -> None:
+        q.put_nowait(event)
 
     def _notify(self, event: dict[str, Any]) -> None:
-        for q in list(self._subscribers):
-            q.put_nowait(event)
+        for loop, q in list(self._subscribers):
+            try:
+                loop.call_soon_threadsafe(self._enqueue_notification, q, event)
+            except RuntimeError:
+                self.unsubscribe(q)
 
     def publish_event(
         self,

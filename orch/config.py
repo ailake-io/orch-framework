@@ -68,12 +68,20 @@ class HistoryConfig(BaseModel):
     retention_days: int = 90
 
 
+class MergeGateConfig(BaseModel):
+    """Commands run from the agent worktree before a branch can be merged."""
+
+    commands: list[list[str]] = Field(default_factory=list)
+    timeout_seconds: int = Field(default=600, ge=1, le=7200)
+
+
 class OrchConfig(BaseModel):
     deployment: DeploymentConfig = Field(default_factory=DeploymentConfig)
     providers: dict[str, ProviderConfig] = Field(default_factory=dict)
     routing_policy: RoutingPolicy = Field(default_factory=RoutingPolicy)
     security: SecurityConfig = Field(default_factory=SecurityConfig)
     history: HistoryConfig = Field(default_factory=HistoryConfig)
+    merge_gate: MergeGateConfig = Field(default_factory=MergeGateConfig)
     pinned_provider: str | None = None
     pinned_model: str | None = None
 
@@ -146,9 +154,14 @@ def load_config(repo_root: Path) -> OrchConfig:
     if local_cfg.exists():
         raw.update(yaml.safe_load(local_cfg.read_text(encoding="utf-8")) or {})
 
-    if not raw:
-        return build_default_config()
-    return OrchConfig.model_validate(raw)
+    config = build_default_config() if not raw else OrchConfig.model_validate(raw)
+    forced_auth = os.getenv("ORCH_FORCE_API_AUTH", "").strip()
+    if forced_auth:
+        if forced_auth != "api_key":
+            raise ValueError("ORCH_FORCE_API_AUTH currently supports only 'api_key'")
+        for provider in config.providers.values():
+            provider.auth = "api_key"
+    return config
 
 
 def build_default_config() -> OrchConfig:

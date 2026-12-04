@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -13,6 +14,8 @@ from orch.drivers import HybridAgentDriver
 from orch.mcp_server import SharedMCPServer
 from orch.storage import BlackboardStore, HistoryRecord
 from orch.worktree_manager import WorktreeManager
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -32,6 +35,7 @@ class TaskNode:
     last_seen_event_id: int = 0
     paused: bool = False
     inbox: list[str] = field(default_factory=list)
+    last_error: str = ""
 
 
 class OrchestratorEngine:
@@ -42,7 +46,13 @@ class OrchestratorEngine:
         self.config = config
         self.session_id = f"sess-{uuid.uuid4().hex[:8]}"
         self.store = BlackboardStore(self.repo_root / config.deployment.db_path)
-        self.wt_manager = WorktreeManager(self.repo_root, pool_size=config.deployment.worktree_pool_size)
+        self.wt_manager = WorktreeManager(
+            self.repo_root,
+            pool_size=config.deployment.worktree_pool_size,
+            merge_gate=config.merge_gate,
+            require_merge_gate=config.security.require_merge_gate,
+            blocked_commands=config.security.blocked_commands,
+        )
         self.mcp = SharedMCPServer(
             store=self.store,
             repo_root=self.repo_root,
@@ -89,14 +99,30 @@ class OrchestratorEngine:
             f"You are agent '{agent.agent_id}' (role: {agent.role}) inside the orch multi-AI framework.\n"
             f"RULES:\n"
             f"1. Work strictly inside your isolated Git Worktree.\n"
-            f"2. Before editing shared files, call acquire_lock via MCP ({self.mcp.url}).\n"
-            f"3. Publish API schemas, interfaces, or data contracts via publish_contract so peer models stay aligned.\n"
-            f"4. Never output secrets or credentials.\n\n"
+            f"2. Use available file tools to inspect and edit the worktree.\n"
+            f"3. Never read or output secrets or credentials.\n\n"
             f"=== REPOSITORY AST MAP ===\n{repo_map}"
         )
 
-    async def dispatch_prompt(self, user_prompt: str) -> None:
-        repo_map = self.repo_mapper.build_repo_map(self.repo_root)
+    async def dispatch_prompt(self, user_prompt: str) -> list[str]:
+        try:
+            repo_map = self.repo_mapper.build_repo_map(self.repo_root)
+        except Exception as exc:
+            message = f"Unable to build repository map: {type(exc).__name__}: {exc}"
+            for node in self.agents.values():
+                node.status = "ERROR"
+                node.last_error = message
+            try:
+                self.store.publish_event(
+                    agent_id="orchestrator",
+                    provider="system",
+                    model="system",
+                    event_type="dispatch_failed",
+                    payload={"error": message},
+                )
+            except Exception:
+                logger.exception("Could not publish task-dispatch failure")
+            return [f"{node.agent_id}: {message}" for node in self.agents.values()]
 
         # Publish initial shared task envelope to Blackboard
         self.store.publish_event(
@@ -121,11 +147,71 @@ class OrchestratorEngine:
         tasks = []
         for agent_id, node in self.agents.items():
             node.objective = role_instructions.get(agent_id, user_prompt)
+            node.last_error = ""
             tasks.append(asyncio.create_task(self.run_agent_turn(node, repo_map)))
 
-        await asyncio.gather(*tasks, return_exceptions=True)
+        outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+        for node, outcome in zip(self.agents.values(), outcomes):
+            if isinstance(outcome, BaseException):
+                node.status = "ERROR"
+                node.last_error = f"{type(outcome).__name__}: {outcome}"
+                try:
+                    self.store.publish_event(
+                        agent_id=node.agent_id,
+                        provider=node.provider,
+                        model=node.model,
+                        event_type="turn_failed",
+                        payload={"error": node.last_error},
+                    )
+                except Exception:
+                    logger.exception("Could not publish failure event for agent %s", node.agent_id)
+        return [
+            f"{node.agent_id}: {node.last_error}"
+            for node in self.agents.values()
+            if node.status == "ERROR"
+        ]
 
     async def run_agent_turn(
+        self,
+        node: TaskNode,
+        repo_map: str | None = None,
+        extra_instruction: str | None = None,
+        continue_session: bool = False,
+    ) -> None:
+        try:
+            await self._run_agent_turn_impl(node, repo_map, extra_instruction, continue_session)
+        except Exception as exc:
+            message = f"{type(exc).__name__}: {exc}"
+            node.status = "ERROR"
+            node.last_error = message
+            try:
+                self.store.publish_event(
+                    agent_id=node.agent_id,
+                    provider=node.provider,
+                    model=node.model,
+                    event_type="turn_failed",
+                    payload={"error": message},
+                )
+                self.store.record_history(
+                    HistoryRecord(
+                        session_id=self.session_id,
+                        task_id=node.task_id,
+                        agent_id=node.agent_id,
+                        role=node.role,
+                        provider=node.provider or "unknown",
+                        auth_mode=node.auth_mode or "unknown",
+                        requested_model=node.model or "unknown",
+                        routed_model=node.model or "unknown",
+                        action_type="agent_execution_error",
+                        summary=message[:500],
+                        status="failed",
+                    )
+                )
+            except Exception:
+                # Preserve the original failure and visible agent state if the ledger is unavailable.
+                logger.exception("Could not persist failure for agent %s", node.agent_id)
+
+    async def _run_agent_turn_impl(
         self,
         node: TaskNode,
         repo_map: str | None = None,
@@ -142,6 +228,7 @@ class OrchestratorEngine:
         model = self.config.resolve_model(provider, role_target.tier, role_target.model_override)
         node.provider = provider
         node.model = model
+        node.auth_mode = self.config.providers[provider].auth if provider in self.config.providers else "api_key"
         node.status = "WORKING"
 
         slot = await self.wt_manager.provision_slot(
@@ -207,9 +294,20 @@ class OrchestratorEngine:
             task_id=node.task_id,
         )
 
+        if result.success:
+            gate_ok, gate_message = await self.wt_manager.run_quality_checks(slot.branch)
+        else:
+            gate_ok, gate_message = False, "Skipped because agent execution failed"
+        if result.success and not gate_ok:
+            result.success = False
+            result.output_text = f"{result.output_text}\n\nMerge Gate failed:\n{gate_message}".strip()
+            node.last_error = gate_message
+
         node.tokens_total += result.prompt_tokens + result.completion_tokens
         node.cached_tokens += result.cached_tokens
         node.cost_usd += result.cost_usd
+        if not result.success and not node.last_error:
+            node.last_error = result.output_text[:500] or "Provider returned an unsuccessful result"
         node.status = "MERGE_READY" if result.success else "ERROR"
 
         summary_snippet = result.output_text[:280].replace("\n", " ")
@@ -218,7 +316,7 @@ class OrchestratorEngine:
             provider=result.provider,
             model=result.routed_model,
             event_type="turn_completed" if result.success else "turn_failed",
-            payload={"summary": summary_snippet, "diff_stat": diff_stat},
+            payload={"summary": summary_snippet, "diff_stat": diff_stat, "merge_gate": gate_message},
         )
 
         self.store.record_history(

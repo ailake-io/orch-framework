@@ -11,7 +11,38 @@ from orch.config import build_default_config, detect_environment, load_config
 from orch.history import HistoryReporter
 from orch.router import OrchestratorEngine
 from orch.storage import BlackboardStore
-from orch.tui import OrchTUI
+
+
+def _suggest_merge_checks(repo_root: Path) -> list[list[str]]:
+    checks: list[list[str]] = []
+    if (repo_root / "pyproject.toml").exists():
+        if (repo_root / "tests").is_dir() or any(repo_root.glob("test_*.py")):
+            checks.append(["python", "-m", "pytest", "-q"])
+        else:
+            python_roots = [
+                path.name
+                for path in repo_root.iterdir()
+                if path.is_dir()
+                and path.name not in {".git", ".orch", ".venv", "venv", "node_modules", "dist", "build"}
+                and any(path.rglob("*.py"))
+            ]
+            source_paths = python_roots or ["."]
+            checks.append(["python", "-m", "compileall", "-q", *source_paths])
+
+    package_json = repo_root / "package.json"
+    if package_json.exists():
+        try:
+            package = json.loads(package_json.read_text(encoding="utf-8"))
+            if (package.get("scripts") or {}).get("test"):
+                runner = "pnpm" if (repo_root / "pnpm-lock.yaml").exists() else "yarn" if (repo_root / "yarn.lock").exists() else "npm"
+                checks.append([runner, "test"])
+        except (OSError, json.JSONDecodeError):
+            pass
+    if (repo_root / "go.mod").exists():
+        checks.append(["go", "test", "./..."])
+    if (repo_root / "Cargo.toml").exists():
+        checks.append(["cargo", "test"])
+    return checks
 
 
 def cmd_init(repo_root: Path) -> None:
@@ -30,11 +61,14 @@ def cmd_init(repo_root: Path) -> None:
     cfg_path = repo_root / "agents.yaml"
     if not cfg_path.exists():
         default_cfg = build_default_config()
+        default_cfg.merge_gate.commands = _suggest_merge_checks(repo_root)
         cfg_path.write_text(
             yaml.safe_dump(default_cfg.model_dump(exclude_none=True), sort_keys=False),
             encoding="utf-8",
         )
         print(f"Created {cfg_path}")
+        if not default_cfg.merge_gate.commands:
+            print("No project test command detected; configure merge_gate.commands before merging agent work.")
     else:
         print(f"Existing {cfg_path} preserved")
 
@@ -73,9 +107,9 @@ def main() -> None:
     sub.add_parser("init", help="Initialize .orch/ and auto-detect CLI logins & API keys")
     sub.add_parser("doctor", help="Check CLI logins, API keys, and environment readiness")
 
-    run_p = sub.add_parser("run", help="Run multi-agent orchestration (TUI or --headless)")
+    run_p = sub.add_parser("run", help="Run a development task (TUI or one-shot --headless)")
     run_p.add_argument("prompt", nargs="?", default=None, help="Development task prompt")
-    run_p.add_argument("--headless", action="store_true", help="Run without TUI (for servers/CI/cloud)")
+    run_p.add_argument("--headless", action="store_true", help="Run one task without the TUI")
 
     hist_p = sub.add_parser("history", help="Inspect per-model execution history")
     hist_p.add_argument("--by-model", action="store_true", help="Aggregate tokens, cost, and actions per model")
@@ -99,18 +133,33 @@ def main() -> None:
     prompt = getattr(args, "prompt", None) or (" ".join(unknown) if unknown else None)
     headless = getattr(args, "headless", False)
 
+    if headless and not prompt:
+        parser.error("run --headless requires a task prompt")
+
     cfg = load_config(repo_root)
-    engine = OrchestratorEngine(repo_root=repo_root, config=cfg)
 
     if headless:
+        engine = OrchestratorEngine(repo_root=repo_root, config=cfg)
         engine.start_services()
+        exit_code = 0
         try:
-            if prompt:
-                asyncio.run(engine.dispatch_prompt(prompt))
+            failures = asyncio.run(engine.dispatch_prompt(prompt))
+            if failures:
+                exit_code = 1
+                print("Task failed for one or more agents:")
+                for failure in failures:
+                    print(f"  - {failure}")
             print(HistoryReporter(engine.store).export_changelog(fmt="md"))
         finally:
             engine.stop_services()
+        if exit_code:
+            raise SystemExit(exit_code)
     else:
+        try:
+            from orch.tui import OrchTUI
+        except ImportError as exc:
+            parser.error(f"TUI dependency missing; install with 'pip install orch-ai[tui]': {exc}")
+        engine = OrchestratorEngine(repo_root=repo_root, config=cfg)
         app = OrchTUI(engine=engine, initial_prompt=prompt)
         app.run()
 

@@ -91,3 +91,8 @@ history:
   enabled: true
   track_diffs: true
   retention_days: 90
+
+merge_gate:
+  commands:
+    - [python, -m, compileall, -q, orch]
+  timeout_seconds: 300
