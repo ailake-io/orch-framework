@@ -196,14 +196,56 @@ class OrchestratorEngine:
                 logger.exception("Could not publish busy-agent rejection for %s", node.agent_id)
             return reason
 
+        lock_path = f"worktree:{node.agent_id}"
+        lock_owner = f"{self.session_id}:{node.agent_id}"
+        acquired, lock_message = self.store.acquire_lock(
+            lock_path, lock_owner, "orchestrator_turn", ttl_seconds=120
+        )
+        if not acquired:
+            reason = f"Agent worktree is already in use by another orch process ({lock_message})."
+            try:
+                self.store.publish_event(
+                    agent_id=node.agent_id,
+                    provider=node.provider,
+                    model=node.model,
+                    event_type="turn_rejected",
+                    payload={"error": reason},
+                )
+            except Exception:
+                logger.exception("Could not publish cross-process busy rejection for %s", node.agent_id)
+            return reason
+
         self._active_agents.add(node.agent_id)
+        turn_task: asyncio.Task[None] | None = None
+
+        async def maintain_lease() -> None:
+            while True:
+                await asyncio.sleep(30)
+                if not self.store.renew_lock(lock_path, lock_owner, ttl_seconds=120):
+                    return
+
+        lease_task: asyncio.Task[None] = asyncio.create_task(maintain_lease())
         try:
             while node.paused:
+                if lease_task.done():
+                    raise RuntimeError("Lost the cross-process worktree lease while this task was paused.")
                 node.status = "PAUSED"
                 await asyncio.sleep(0.3)
             node.status = "QUEUED"
             async with self._worktree_semaphore:
-                await self._run_agent_turn_impl(node, repo_map, extra_instruction, continue_session, objective)
+                turn_task = asyncio.create_task(
+                    self._run_agent_turn_impl(node, repo_map, extra_instruction, continue_session, objective)
+                )
+                done, _ = await asyncio.wait(
+                    {turn_task, lease_task}, return_when=asyncio.FIRST_COMPLETED
+                )
+                if lease_task in done:
+                    turn_task.cancel()
+                    await asyncio.gather(turn_task, return_exceptions=True)
+                    raise RuntimeError("Lost the cross-process worktree lease; stopped this task for safety.")
+                lease_task.cancel()
+                await asyncio.gather(lease_task, return_exceptions=True)
+                await turn_task
         except Exception as exc:
             message = f"{type(exc).__name__}: {exc}"
             node.status = "ERROR"
@@ -236,6 +278,13 @@ class OrchestratorEngine:
                 logger.exception("Could not persist failure for agent %s", node.agent_id)
             return message
         finally:
+            for task in (turn_task, lease_task):
+                if task is not None and not task.done():
+                    task.cancel()
+            pending = [task for task in (turn_task, lease_task) if task is not None]
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            self.store.release_lock(lock_path, lock_owner)
             self._active_agents.discard(node.agent_id)
         return node.last_error if node.status == "ERROR" else None
 

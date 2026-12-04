@@ -178,7 +178,11 @@ class HybridAgentDriver:
         elif provider == "gemini":
             cmd = ["gemini", "-p", prompt, "-m", model, "--output-format", "stream-json", "--approval-mode", "auto_edit"]
             sandbox_mode = self.config.security.gemini_cli_sandbox
-            docker_available = shutil.which("docker") is not None
+            docker_available, docker_reason = (
+                await self._docker_sandbox_available()
+                if sandbox_mode != "disabled"
+                else (False, "disabled by configuration")
+            )
             if sandbox_mode == "required" and not docker_available:
                 return DriverResult(
                     agent_id=agent_id,
@@ -186,7 +190,7 @@ class HybridAgentDriver:
                     auth_mode=auth_mode,
                     requested_model=model,
                     routed_model=model,
-                    output_text="Gemini CLI sandbox is required but Docker was not found in PATH.",
+                    output_text=f"Gemini CLI sandbox is required but Docker is unavailable: {docker_reason}",
                     success=False,
                 )
             if sandbox_mode == "required" or (sandbox_mode == "auto" and docker_available):
@@ -279,6 +283,30 @@ class HybridAgentDriver:
             success=(proc.returncode == 0),
             rate_limited=rate_limited,
         )
+
+    async def _docker_sandbox_available(self) -> tuple[bool, str]:
+        docker = shutil.which("docker")
+        if docker is None:
+            return False, "docker executable was not found in PATH"
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                docker,
+                "info",
+                "--format",
+                "{{.ServerVersion}}",
+                env=sanitized_process_environment(),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=3)
+        except (OSError, asyncio.TimeoutError) as exc:
+            return False, f"Docker daemon check failed ({type(exc).__name__})"
+        if proc.returncode != 0:
+            detail = stderr.decode("utf-8", errors="replace").strip()
+            return False, detail or f"docker info exited with status {proc.returncode}"
+        if not stdout.decode("utf-8", errors="replace").strip():
+            return False, "docker info returned no server version"
+        return True, "Docker daemon is available"
 
     async def _run_openrouter_api(
         self,

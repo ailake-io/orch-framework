@@ -71,3 +71,18 @@ def test_api_workspace_locks_writes_and_blocks_credentials(tmp_path: Path) -> No
     assert escaped["ok"] is False
     assert "Path escape" in escaped["error"]
 
+
+def test_lock_lease_is_shared_and_can_only_be_renewed_by_owner(tmp_path: Path) -> None:
+    db_path = tmp_path / ".orch" / "state.db"
+    first = BlackboardStore(db_path)
+    second = BlackboardStore(db_path)
+
+    assert first.acquire_lock("worktree:backend", "session-a:backend", "turn")[0]
+    acquired, message = second.acquire_lock("worktree:backend", "session-b:backend", "turn")
+    assert not acquired
+    assert "session-a" in message
+    assert not second.renew_lock("worktree:backend", "session-b:backend")
+    assert first.renew_lock("worktree:backend", "session-a:backend")
+    first.release_lock("worktree:backend", "session-a:backend")
+    assert second.acquire_lock("worktree:backend", "session-b:backend", "turn")[0]
+

@@ -11,6 +11,7 @@ from orch.config import build_default_config, detect_environment, load_config
 from orch.history import HistoryReporter
 from orch.router import OrchestratorEngine
 from orch.storage import BlackboardStore
+from orch.worktree_manager import WorktreeManager
 
 
 def _suggest_merge_checks(repo_root: Path) -> list[list[str]]:
@@ -100,12 +101,30 @@ def cmd_history(repo_root: Path, by_model: bool, export_fmt: str | None) -> None
         )
 
 
+def cmd_clean(repo_root: Path, apply: bool) -> None:
+    cfg = load_config(repo_root)
+    store = BlackboardStore(repo_root / cfg.deployment.db_path)
+    manager = WorktreeManager(
+        repo_root,
+        pool_size=cfg.deployment.worktree_pool_size,
+        merge_gate=cfg.merge_gate,
+        require_merge_gate=cfg.security.require_merge_gate,
+        blocked_commands=cfg.security.blocked_commands,
+    )
+    results = asyncio.run(manager.cleanup_worktrees(apply=apply, store=store))
+    for result in results:
+        print(result)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="orch", description="Multi-provider AI development orchestrator")
     sub = parser.add_subparsers(dest="command")
 
     sub.add_parser("init", help="Initialize .orch/ and auto-detect CLI logins & API keys")
     sub.add_parser("doctor", help="Check CLI logins, API keys, and environment readiness")
+
+    clean_p = sub.add_parser("clean", help="Inspect stale managed worktrees; use --apply to remove safe candidates")
+    clean_p.add_argument("--apply", action="store_true", help="Remove only clean, merged, unlocked worktrees and branches")
 
     run_p = sub.add_parser("run", help="Run a development task (TUI or one-shot --headless)")
     run_p.add_argument("prompt", nargs="?", default=None, help="Development task prompt")
@@ -124,6 +143,10 @@ def main() -> None:
 
     if args.command == "doctor":
         print(json.dumps(detect_environment(), indent=2))
+        return
+
+    if args.command == "clean":
+        cmd_clean(repo_root, apply=args.apply)
         return
 
     if args.command == "history":
