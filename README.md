@@ -79,7 +79,7 @@ ruff check orch tests
 pytest
 ```
 
-O Merge Gate configurado em `agents.yaml` também executa compilação, Ruff e pytest. O workflow do GitHub roda essas verificações em Python 3.11–3.13 e valida a imagem e o executor headless do Compose.
+O Merge Gate configurado em `agents.yaml` também executa compilação, Ruff e pytest. O workflow do GitHub roda essas verificações em Python 3.11–3.15 e valida a imagem e o executor headless do Compose.
 
 ## Histórico
 
