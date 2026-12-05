@@ -3,7 +3,7 @@
 Estes exemplos mostram as APIs principais do `orch` usando dados fictícios e bancos temporários. Eles não chamam provedores de IA e não alteram o repositório. Execute-os a partir da raiz do projeto depois de instalar as dependências:
 
 ```bash
-python -m pip install -e ".[all,dev]"
+python -m pip install -e ".[dev]"
 python examples/01_config.py
 ```
 
