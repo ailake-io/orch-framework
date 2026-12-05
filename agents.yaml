@@ -2,9 +2,9 @@
 # Suporta assinaturas locais via CLI (claude, gemini, codex), APIs diretas e OpenRouter.
 
 deployment:
-  mode: "local"                  # local | server | cloud
+  mode: "local"                  # somente o modo local está implementado
   worktree_pool_size: 4
-  mcp_transport: "http"          # http | stdio
+  mcp_transport: "http"          # o runtime atual usa HTTP local
   mcp_host: "127.0.0.1"
   mcp_port: 8765
   db_path: ".orch/state.db"
@@ -50,7 +50,7 @@ providers:
 routing_policy:
   triage_router:
     provider: "gemini"
-    tier: "fast"
+    tier: "fast"                 # identifica o evento; não executa triagem LLM
   overflow_to_openrouter: true   # Transborda automaticamente se CLI atingir rate limit (429)
 
   roles:
@@ -89,9 +89,9 @@ security:
     - "wget | sh"
 
 history:
-  enabled: true
-  track_diffs: true
-  retention_days: 90
+  enabled: true                  # opções reservadas; gravação ainda não pode ser desativada
+  track_diffs: true              # ainda não controla a coleta de diffs
+  retention_days: 90              # expurgo automático ainda não está implementado
 
 merge_gate:
   commands:

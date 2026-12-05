@@ -74,7 +74,7 @@ Em cada cliente, configure `ORCH_COORDINATION_URL` com a URL HTTPS e `ORCH_COORD
 
 Para inspecionar worktrees antigos, rode `orch clean` (somente prévia). `orch clean --apply` remove apenas branches `ai/*` já integradas e worktrees limpos sem lease ativo; mudanças pendentes ou arquivos de configuração runtime alterados são mantidos.
 
-Veja [exemplos executáveis](examples/README.md) para configuração, Blackboard e histórico, ferramentas de workspace, mapa do repositório e leases. Eles usam dados temporários e não chamam provedores de IA, salvo o exemplo de execução real descrito separadamente.
+Veja [exemplos executáveis](examples/README.md) para configuração, Blackboard e histórico, ferramentas de workspace, mapa do repositório, leases e ciclo de worktree. Os exemplos usam dados temporários e não chamam provedores de IA. Para uma tarefa real, configure credenciais e execute `orch run` ou `orch run --headless`.
 
 Se o Merge Gate falhar, o branch é preservado. Corrija e faça commit das mudanças no worktree do agente; depois use `/gate <agente>` para repetir as verificações e `/merge <agente>` para integrar. Para pedir ao agente que continue explicitamente nesse branch, use `@<agente> <instrução>`. Uma nova tarefa normal não redefine branches ainda não integrados nem worktrees com alterações locais, para não descartar trabalho pendente.
 
@@ -82,7 +82,9 @@ Se o Merge Gate falhar, o branch é preservado. Corrija e faça commit das mudan
 
 Para autenticação por API, os agentes recebem ferramentas limitadas a listar, ler e escrever arquivos no próprio worktree. O jail bloqueia caminhos externos, metadados Git/Orch e arquivos de credenciais, e o redator remove segredos detectados antes de enviar conteúdo lido ao provedor. Essas ferramentas de API não executam comandos de shell; os comandos de qualidade são definidos pelo operador em `merge_gate.commands`.
 
-Para autenticação por CLI, o `orch` envia apenas um ambiente reduzido ao processo filho. Claude recebe somente ferramentas de arquivo, usa `--restricted` para limitar essas ferramentas ao diretório de trabalho e não carrega configurações/MCPs do usuário; veja o [modo restrito](https://code.claude.com/docs/en/sandboxing). Gemini usa `auto_edit` e ativa o [sandbox nativo](https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/sandbox.md) quando o executável Docker e o daemon estão acessíveis. Codex usa `workspace-write`, aprovação `on-request` e ignora configurações do usuário ([sandbox Codex](https://developers.openai.com/codex/security)). `security.gemini_cli_sandbox` aceita `required` (padrão), `auto` ou `disabled`. O modo `required` falha fechado se Docker ou o daemon não estiver disponível; `auto` permite continuar só com as confirmações nativas da CLI. Esses controles são específicos de cada ferramenta e não formam um sandbox comum do sistema operacional. O `orch clean` lista candidatos sem apagar; `orch clean --apply` remove somente worktrees limpos, mesclados e sem lease ativo, preservando alterações e branches pendentes. As CLIs precisam oferecer as opções de isolamento usadas pelo `orch`; use `orch doctor` para conferir a instalação.
+Para autenticação por CLI, o `orch` envia apenas um ambiente reduzido ao processo filho. Claude recebe somente ferramentas de arquivo, usa `--restricted` para limitar ferramentas integradas ao diretório de trabalho e carrega apenas configurações gerenciadas e as passadas explicitamente; consulte a [referência da CLI Claude](https://code.claude.com/docs/en/cli-reference#cli-flags). Esse modo exige Claude Code v2.1.248 ou posterior e não é um sandbox do sistema operacional. Gemini usa `auto_edit` e ativa o [sandbox nativo](https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/sandbox.md) quando o executável Docker e o daemon estão acessíveis. Codex usa `workspace-write`, aprovação `on-request` e ignora configurações do usuário ([sandbox Codex](https://developers.openai.com/codex/security)). `security.gemini_cli_sandbox` aceita `required` (padrão), `auto` ou `disabled`. O modo `required` falha fechado se Docker ou o daemon não estiver disponível; `auto` permite continuar só com as confirmações nativas da CLI. Esses controles são específicos de cada ferramenta e não formam um sandbox comum do sistema operacional. O `orch clean` lista candidatos sem apagar; `orch clean --apply` remove somente worktrees limpos, mesclados e sem lease ativo, preservando alterações e branches pendentes. As CLIs precisam oferecer as opções de isolamento usadas pelo `orch`; use `orch doctor` para conferir a instalação.
+
+O servidor MCP usa HTTP local e não tem autenticação própria. Ele escuta em `127.0.0.1` por padrão; mantenha-o nessa interface e não o exponha à rede sem uma camada adicional de autenticação e transporte seguro.
 
 ## Merge Gate
 
@@ -130,3 +132,5 @@ orch history
 orch history --by-model
 orch history --export md
 ```
+
+O histórico guarda registros por turno e eventos do Blackboard. As opções `history.enabled`, `history.track_diffs` e `history.retention_days` são aceitas em `agents.yaml`, mas ainda não desativam a gravação, controlam coleta de diffs nem fazem expurgo automático.
