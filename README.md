@@ -74,6 +74,8 @@ Em cada cliente, configure `ORCH_COORDINATION_URL` com a URL HTTPS e `ORCH_COORD
 
 Para inspecionar worktrees antigos, rode `orch clean` (somente prévia). `orch clean --apply` remove apenas branches `ai/*` já integradas e worktrees limpos sem lease ativo; mudanças pendentes ou arquivos de configuração runtime alterados são mantidos.
 
+Veja [exemplos executáveis](examples/README.md) para configuração, Blackboard e histórico, ferramentas de workspace, mapa do repositório e leases. Eles usam dados temporários e não chamam provedores de IA, salvo o exemplo de execução real descrito separadamente.
+
 Se o Merge Gate falhar, o branch é preservado. Corrija e faça commit das mudanças no worktree do agente; depois use `/gate <agente>` para repetir as verificações e `/merge <agente>` para integrar. Para pedir ao agente que continue explicitamente nesse branch, use `@<agente> <instrução>`. Uma nova tarefa normal não redefine branches ainda não integrados nem worktrees com alterações locais, para não descartar trabalho pendente.
 
 ## Provedores e permissões
