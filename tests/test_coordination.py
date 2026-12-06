@@ -187,6 +187,15 @@ def test_remote_coordination_service_authenticates_and_serializes_leases(tmp_pat
                     if attempt == 39:
                         pytest.fail("coordination service did not start")
                     await asyncio.sleep(0.05)
+            async with httpx.AsyncClient(timeout=2) as client:
+                assert (await client.get(f"http://127.0.0.1:{port}/readyz")).status_code == 200
+                assert (await client.get(f"http://127.0.0.1:{port}/metrics")).status_code == 401
+                metrics = await client.get(
+                    f"http://127.0.0.1:{port}/metrics",
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+                assert metrics.status_code == 200
+                assert "orch_coordination_database_bytes" in metrics.text
             assert acquired
             other_acquired, message = await service.acquire(key, "worker-b", "turn", 120)
             assert not other_acquired

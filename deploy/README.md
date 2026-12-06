@@ -1,6 +1,6 @@
 # Serviço remoto de coordenação
 
-Este Compose sobe o serviço de coordenação e um proxy Caddy com HTTPS automático. Ele persiste o banco SQLite em um volume Docker, mantém o servidor HTTP em uma rede interna acessível apenas pelo Caddy e expõe somente as portas 80/443 do proxy. A opção `--trusted-proxy` libera o bind HTTP dentro dessa rede privada; não publique a porta 8766 no host.
+Este Compose sobe o serviço de coordenação e um proxy Caddy com HTTPS automático. Por padrão, persiste o SQLite em um volume Docker; também pode conectar a um PostgreSQL externo configurado por `ORCH_COORDINATION_DATABASE_URL`. O servidor HTTP fica em uma rede interna acessível apenas pelo Caddy e só as portas 80/443 do proxy são expostas. A opção `--trusted-proxy` libera o bind HTTP nessa rede; não publique a porta 8766 no host.
 
 ## Requisitos do host
 
@@ -60,9 +60,40 @@ docker compose --env-file deploy/.env -f deploy/coordination-compose.yml logs -f
 curl --fail https://SEU_DOMINIO/healthz
 ```
 
-O endpoint `/healthz` responde `200` sem autenticação e não expõe estado interno. O Compose reinicia ambos os serviços após reinicialização do host. O volume `coordination_data` contém o SQLite; inclua-o no plano de backup do host. Os volumes `caddy_data` e `caddy_config` guardam certificados e estado do proxy.
+`/healthz` verifica que o processo está vivo; `/readyz` verifica a conexão com o banco. O endpoint Prometheus `/metrics` exige bearer token e expõe contagem de respostas por status, tempo total de requisições, conexões ativas e tamanho do banco. O Compose reinicia os serviços após reinicialização do host. Faça backups regulares e teste a restauração antes de depender do serviço:
 
-O serviço expira eventos, runs/artefatos de workspace e leases vencidos depois de 90 dias, executando a limpeza na inicialização e a cada hora. Por namespace, são aceitos até 250.000 eventos retidos e 256 runs, cada estado com no máximo 512 KiB; por run, até 512 artefatos com no máximo 64 MiB somados (cada artefato continua limitado a 128 KiB). O banco SQLite tem limite global padrão de 5 GiB. O servidor processa até 64 requisições simultâneas, limita cada cliente a 600 requisições por minuto e encerra conexões inativas após 15 segundos. Ajuste esses padrões no `deploy/.env`; a API responde `429` ao atingir limites de quantidade/requisições, `413` ao exceder cotas por objeto/run e `507` quando o banco atingir o limite global.
+```bash
+deploy/backup-coordination.sh
+deploy/verify-coordination-backup.sh backups/coordination/coordination-ARQUIVO.sqlite3
+```
+
+O backup SQLite usa a API consistente do SQLite; a verificação restaura uma cópia temporária e executa `PRAGMA integrity_check`. Com PostgreSQL, o host precisa de `pg_dump` com a mesma versão major ou mais nova que o servidor; o script gera um arquivo customizado e verifica se ele é legível. Teste também a restauração em um banco descartável com `pg_restore --dbname=URL_DO_BANCO_TEMPORARIO arquivo.dump`. Mantenha cópias fora do host e defina retenção/criptografia no destino. O volume mantém certificados Caddy.
+
+Para executar diariamente às 02:00, configure um timer do host (cron, systemd ou equivalente) para chamar `deploy/backup-coordination.sh`; por padrão, o script conserva 30 dias (`ORCH_BACKUP_RETENTION_DAYS`) e grava em `backups/coordination` (`ORCH_BACKUP_DIR`). Sincronize esse diretório para armazenamento fora do host e monitore o resultado/exit code do timer.
+
+O serviço expira eventos, runs/artefatos de workspace e leases vencidos depois de 90 dias, com limpeza na inicialização e a cada hora. Por namespace, são aceitos até 250.000 eventos retidos e 256 runs; cada estado tem limite de 512 KiB. Por run, são aceitos 512 artefatos e 64 MiB somados (cada artefato continua limitado a 128 KiB). O teto global de 5 GiB se aplica somente ao SQLite. O servidor processa até 64 requisições simultâneas e limita cada cliente a 600 requisições por minuto; o rate limit é persistido no banco e compartilhado entre instâncias. Ajuste os padrões no `deploy/.env`; a API responde `429` para cotas de quantidade/rate limit, `413` para cotas por objeto/run e `507` se o banco reportar falta de espaço.
+
+### PostgreSQL
+
+Instale a distribuição com o extra `postgres` (a imagem do serviço já inclui o driver), configure um PostgreSQL acessível pelo host do serviço e defina no `deploy/.env`:
+
+```dotenv
+ORCH_COORDINATION_DATABASE_URL=postgresql://orch:senha@db.example.net:5432/orch?sslmode=require
+ORCH_COORDINATION_DATABASE_POOL_SIZE=32
+```
+
+Proteja o arquivo `.env` com permissões `0600` e use um usuário PostgreSQL dedicado com acesso apenas ao banco do orch. O serviço cria/atualiza as tabelas necessárias no primeiro start. `ORCH_COORDINATION_DATABASE_URL_FILE` pode apontar para um arquivo de segredo quando o caminho também estiver montado dentro do container. Para migrar um servidor existente, primeiro gere um backup SQLite com o serviço ativo; depois pare o serviço, defina a URL de destino e copie o backup para um banco PostgreSQL vazio:
+
+```bash
+deploy/backup-coordination.sh
+docker compose --env-file deploy/.env -f deploy/coordination-compose.yml stop orch-coordination
+export ORCH_COORDINATION_DATABASE_URL='postgresql://orch:senha@db.example.net:5432/orch?sslmode=require'
+python tools/migrate_coordination_sqlite_to_postgres.py backups/coordination/coordination-ARQUIVO.sqlite3
+```
+
+O script recusa tabelas de destino que já tenham dados e copia eventos, leases, estados, artefatos e rate limits em transação. Valide o serviço com `/readyz` e uma operação de leitura antes de reabrir os workers. Guarde o arquivo SQLite para rollback. Voltar a apontar para ele recupera o estado anterior à migração; dados gravados somente no PostgreSQL depois do cutover não voltam automaticamente ao SQLite. O histórico e estado local de cada clone continuam em SQLite.
+
+Com PostgreSQL, o pool de conexões e o rate limit são compartilhados pelas réplicas. Configure `ORCH_COORDINATION_DATABASE_POOL_SIZE` considerando o limite de conexões do servidor e a quantidade de instâncias. O backend SQLite continua recomendado para uma instância única e pequena; PostgreSQL não elimina a necessidade de backup, monitoramento e teste de capacidade.
 
 Para atualizar o servidor após uma alteração no código:
 
@@ -82,7 +113,20 @@ export ORCH_COORDINATION_TOKEN='TOKEN_DO_WORKER'
 
 Use um gerenciador de segredos ou um arquivo de ambiente fora do repositório, com permissões `0600`, para persistir essas variáveis. O token administrativo do servidor não deve ser distribuído aos workers. Os clientes também precisam de acesso Git para buscar e publicar branches em `origin` quando executarem workspaces distribuídos.
 
-O serviço valida permissões separadas (`leases`, `blackboard`, `workspace`) e a ACL precisa cobrir os namespaces `repo:<hash>` e `workspace:<hash>` usados pelo manifesto. Reinicie o serviço após alterar o arquivo ACL para carregar as novas autorizações:
+O serviço valida permissões separadas (`leases`, `blackboard`, `workspace`) e a ACL precisa cobrir os namespaces `repo:<hash>` e `workspace:<hash>` usados pelo manifesto. Para rotacionar um token sem interromper o cliente: gere um token novo e seu SHA-256, adicione-o como uma segunda entrada no ACL, reinicie o serviço, atualize o cliente, confirme `/readyz` e uma operação autorizada, remova a entrada antiga e reinicie novamente. Para revogação urgente, remova a entrada antiga e reinicie o serviço imediatamente. O token administrativo deve ser rotacionado atualizando o arquivo secreto e reiniciando o container.
+
+## Medir capacidade
+
+Execute o gerador de carga somente em staging com um namespace de teste autorizado. Ele grava eventos reais no Blackboard, então não use produção; os eventos seguem a retenção normal e contam para as cotas do namespace.
+
+```bash
+export ORCH_COORDINATION_URL=https://coord-staging.example.com
+export ORCH_COORDINATION_TOKEN='TOKEN_DE_STAGING'
+export ORCH_COORDINATION_NAMESPACE="repo:$(python -c 'import secrets; print(secrets.token_hex(12))')"
+python tools/coordination_load_test.py --count 500 --concurrency 32
+```
+
+O relatório inclui throughput, latências p50/p95 e status HTTP. Repita com os mesmos limites para SQLite e PostgreSQL e aumente `--count`/`--concurrency` gradualmente; monitore `/metrics` durante a execução. O teste de CI também cobre disputa concorrente por leases em PostgreSQL, rate limit compartilhado entre instâncias de storage e rejeição quando o servidor atinge seu limite de handlers.
 
 ```bash
 docker compose --env-file deploy/.env -f deploy/coordination-compose.yml restart orch-coordination

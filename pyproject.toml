@@ -20,6 +20,7 @@ dev = ["pytest>=8.0.0", "ruff>=0.11.0"]
 all = [
     "textual>=0.85.0",
 ]
+postgres = ["psycopg[binary,pool]>=3.2,<4"]
 
 [project.scripts]
 orch = "orch.cli:main"

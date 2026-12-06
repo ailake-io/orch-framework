@@ -10,6 +10,33 @@ permissions:
   contents: read
 
 jobs:
+  postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: orch_test
+          POSTGRES_USER: orch
+          POSTGRES_PASSWORD: orch-test-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U orch -d orch_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install -e ".[dev,postgres]"
+      - run: pytest -q tests/test_coordination_postgres.py
+        env:
+          ORCH_TEST_POSTGRES_URL: postgresql://orch:orch-test-password@localhost:5432/orch_test
+
   python:
     runs-on: ubuntu-latest
     strategy:
@@ -23,7 +50,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: python -m pip install --upgrade pip
       - run: python -m pip install -e ".[dev,tui]"
-      - run: ruff check orch tests
+      - run: ruff check orch tests tools
       - run: pytest
 
   docker:
@@ -31,9 +58,15 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - run: docker build -f deploy/Dockerfile -t orch-ai:ci .
-      - run: docker run --rm --entrypoint ruff orch-ai:ci check orch tests
+      - run: docker run --rm --entrypoint ruff orch-ai:ci check orch tests tools
       - run: docker run --rm --entrypoint pytest orch-ai:ci -q
       - run: ORCH_PROMPT="CI config validation" docker compose -f deploy/docker-compose.yml config --quiet
+      - name: Validate remote coordination Compose
+        run: |
+          cp deploy/.env.example deploy/.env
+          cp deploy/coordination-secrets/clients.example.json deploy/coordination-secrets/clients.json
+          printf '%s\n' 'ci-only-placeholder-token-not-for-deployment' > deploy/coordination-secrets/admin-token.txt
+          docker compose --env-file deploy/.env -f deploy/coordination-compose.yml config --quiet
       - name: Smoke Compose headless failure reporting
         shell: bash
         run: |

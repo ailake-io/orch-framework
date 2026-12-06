@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 import json
 import sqlite3
 import time
@@ -142,6 +143,12 @@ class BlackboardStore:
                     PRIMARY KEY(namespace, run_id, task_id, artifact_path)
                 );
 
+                CREATE TABLE IF NOT EXISTS coordination_rate_limits (
+                    principal TEXT PRIMARY KEY,
+                    window_start INTEGER NOT NULL,
+                    request_count INTEGER NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_bb_agent ON blackboard_events(agent_id);
                 CREATE INDEX IF NOT EXISTS idx_bb_ts ON blackboard_events(ts);
                 CREATE INDEX IF NOT EXISTS idx_hist_model ON model_history(provider, routed_model);
@@ -167,6 +174,10 @@ class BlackboardStore:
                 conn.executemany(
                     "UPDATE blackboard_events SET coordination_namespace=? WHERE id=?", migrated
                 )
+
+    def _serialize_key(self, conn: Any, key: str) -> None:
+        """Serialize multi-statement quota and lease checks where the backend needs it."""
+        return
 
     def subscribe(self) -> asyncio.Queue[dict[str, Any]]:
         loop = asyncio.get_running_loop()
@@ -206,6 +217,7 @@ class BlackboardStore:
         with self._connect() as conn:
             if coordination_namespace is not None and max_namespace_events is not None:
                 conn.execute("BEGIN IMMEDIATE")
+                self._serialize_key(conn, f"blackboard:{coordination_namespace}")
                 count = conn.execute(
                     "SELECT COUNT(*) FROM blackboard_events WHERE coordination_namespace=?",
                     (coordination_namespace,),
@@ -250,27 +262,24 @@ class BlackboardStore:
         coordination_namespace: str | None = None,
         limit: int | None = None,
     ) -> list[dict[str, Any]]:
+        clauses = ["id > ?"]
+        parameters: list[Any] = [last_seen_id]
+        if coordination_namespace:
+            clauses.append("coordination_namespace=?")
+            parameters.append(coordination_namespace)
+        if exclude_agent:
+            clauses.append("agent_id != ?")
+            parameters.append(
+                f"{coordination_namespace}|{exclude_agent}" if coordination_namespace else exclude_agent
+            )
+        limit_clause = " LIMIT ?" if limit is not None else ""
+        if limit is not None:
+            parameters.append(limit)
         with self._connect() as conn:
-            if coordination_namespace and exclude_agent:
-                rows = conn.execute(
-                    "SELECT * FROM blackboard_events WHERE coordination_namespace=? AND id > ? AND agent_id != ? ORDER BY id ASC LIMIT ?",
-                    (coordination_namespace, last_seen_id, f"{coordination_namespace}|{exclude_agent}", limit if limit is not None else -1),
-                ).fetchall()
-            elif coordination_namespace:
-                rows = conn.execute(
-                    "SELECT * FROM blackboard_events WHERE coordination_namespace=? AND id > ? ORDER BY id ASC LIMIT ?",
-                    (coordination_namespace, last_seen_id, limit if limit is not None else -1),
-                ).fetchall()
-            elif exclude_agent:
-                rows = conn.execute(
-                    "SELECT * FROM blackboard_events WHERE id > ? AND agent_id != ? ORDER BY id ASC LIMIT ?",
-                    (last_seen_id, exclude_agent, limit if limit is not None else -1),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM blackboard_events WHERE id > ? ORDER BY id ASC LIMIT ?",
-                    (last_seen_id, limit if limit is not None else -1),
-                ).fetchall()
+            rows = conn.execute(
+                f"SELECT * FROM blackboard_events WHERE {' AND '.join(clauses)} ORDER BY id ASC{limit_clause}",
+                tuple(parameters),
+            ).fetchall()
 
         return [
             {
@@ -290,6 +299,7 @@ class BlackboardStore:
         now = time.time()
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE;")
+            self._serialize_key(conn, f"lease:{file_path}")
             row = conn.execute(
                 "SELECT agent_id, intent, lease_expires_at FROM file_locks WHERE file_path = ?",
                 (file_path,),
@@ -428,8 +438,35 @@ class BlackboardStore:
             states = state_delete.rowcount
             events = conn.execute("DELETE FROM blackboard_events WHERE ts < ?", (cutoff,)).rowcount
             locks = conn.execute("DELETE FROM file_locks WHERE lease_expires_at <= ?", (time.time(),)).rowcount
+            conn.execute("DELETE FROM coordination_rate_limits WHERE window_start < ?", (int(time.time() // 60) * 60 - 3600,))
             conn.execute("COMMIT")
             return {"artifacts": artifacts, "states": states, "events": events, "locks": locks}
+
+    def allow_rate_limited_request(self, principal: str, requests_per_minute: int) -> tuple[bool, int]:
+        now = time.time()
+        window_start = int(now // 60) * 60
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._serialize_key(conn, f"rate-limit:{principal}")
+            row = conn.execute(
+                "SELECT window_start, request_count FROM coordination_rate_limits WHERE principal=?", (principal,)
+            ).fetchone()
+            count = int(row["request_count"]) if row and int(row["window_start"]) == window_start else 0
+            if count >= requests_per_minute:
+                conn.execute("COMMIT")
+                return False, max(1, window_start + 60 - int(now))
+            conn.execute(
+                "INSERT INTO coordination_rate_limits(principal,window_start,request_count) VALUES(?,?,?) "
+                "ON CONFLICT(principal) DO UPDATE SET window_start=excluded.window_start, "
+                "request_count=excluded.request_count",
+                (principal, window_start, count + 1),
+            )
+            conn.execute("COMMIT")
+            return True, 0
+
+    def storage_size_bytes(self) -> int:
+        candidates = (self.db_path, Path(f"{self.db_path}-wal"), Path(f"{self.db_path}-shm"))
+        return sum(path.stat().st_size for path in candidates if path.exists())
 
     def get_shared_workspace_state(self, namespace: str, run_id: str) -> tuple[int, dict[str, Any]] | None:
         with self._connect() as conn:
@@ -454,6 +491,7 @@ class BlackboardStore:
         encoded = json.dumps(state, ensure_ascii=False)
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            self._serialize_key(conn, f"workspace:{namespace}")
             row = conn.execute(
                 "SELECT revision FROM shared_workspace_state WHERE namespace=? AND run_id=?",
                 (namespace, run_id),
@@ -498,6 +536,7 @@ class BlackboardStore:
     ) -> None:
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            self._serialize_key(conn, f"artifacts:{namespace}:{run_id}")
             existing = conn.execute(
                 """SELECT length(content) FROM shared_workspace_artifacts
                    WHERE namespace=? AND run_id=? AND task_id=? AND artifact_path=?""",
@@ -546,3 +585,216 @@ class BlackboardStore:
             item["files_touched"] = json.loads(item.pop("files_touched_json"))
             results.append(item)
         return results
+
+
+class _HybridRow(dict[str, Any]):
+    """Mapping row compatible with the integer indexing used by SQLite callers."""
+
+    def __getitem__(self, key: str | int) -> Any:
+        if isinstance(key, int):
+            return tuple(self.values())[key]
+        return super().__getitem__(key)
+
+
+def _hybrid_row_factory(cursor: Any):
+    columns = tuple(column.name for column in cursor.description) if cursor.description else ()
+    return lambda values: _HybridRow(zip(columns, values))
+
+
+class _PostgresCursor:
+    def __init__(self, cursor: Any, lastrowid: int | None = None) -> None:
+        self._cursor = cursor
+        self.lastrowid = lastrowid
+
+    @property
+    def rowcount(self) -> int:
+        return self._cursor.rowcount
+
+    def fetchone(self) -> _HybridRow | None:
+        return self._cursor.fetchone()
+
+    def fetchall(self) -> list[_HybridRow]:
+        return self._cursor.fetchall()
+
+
+class _PostgresConnection:
+    def __init__(self, connection: Any) -> None:
+        self._connection = connection
+
+    @staticmethod
+    def _translate_error(exc: Exception) -> Exception:
+        code = getattr(exc, "sqlstate", None)
+        if code == "53100":
+            return sqlite3.OperationalError("database or disk is full")
+        if code in {"55P03", "57014", "53300", "57P03", "40001", "40P01"} or exc.__class__.__name__ in {
+            "OperationalError", "InterfaceError", "PoolTimeout"
+        }:
+            return sqlite3.OperationalError("database is temporarily busy")
+        return exc
+
+    def execute(self, statement: str, parameters: tuple[Any, ...] = ()) -> _PostgresCursor:
+        query = statement.replace("?", "%s")
+        if query.strip().upper().rstrip(";") == "BEGIN IMMEDIATE":
+            query = "BEGIN"
+        returning = None
+        lowered = query.lstrip().lower()
+        if lowered.startswith("insert into blackboard_events") and " returning " not in lowered:
+            query += " RETURNING id"
+            returning = "id"
+        elif lowered.startswith("insert into model_history") and " returning " not in lowered:
+            query += " RETURNING event_id"
+            returning = "event_id"
+        try:
+            cursor = self._connection.execute(query, parameters)
+        except Exception as exc:
+            translated = self._translate_error(exc)
+            if translated is exc:
+                raise
+            raise translated from exc
+        lastrowid = None
+        if returning:
+            row = cursor.fetchone()
+            lastrowid = int(row[returning]) if row else None
+        return _PostgresCursor(cursor, lastrowid)
+
+    def executemany(self, statement: str, parameters: list[tuple[Any, ...]]) -> _PostgresCursor:
+        try:
+            cursor = self._connection.cursor()
+            cursor.executemany(statement.replace("?", "%s"), parameters)
+            return _PostgresCursor(cursor)
+        except Exception as exc:
+            translated = self._translate_error(exc)
+            if translated is exc:
+                raise
+            raise translated from exc
+
+
+class PostgresBlackboardStore(BlackboardStore):
+    """PostgreSQL backend for remote coordination; local project history remains SQLite."""
+
+    def __init__(self, database_url: str, redactor: SecretRedactor | None = None) -> None:
+        try:
+            from psycopg_pool import ConnectionPool, PoolTimeout
+        except ImportError as exc:
+            raise RuntimeError("PostgreSQL coordination requires the 'postgres' extra: pip install orch-ai[postgres]") from exc
+        self.database_url = database_url
+        self._pool_timeout_error = PoolTimeout
+        self.db_path = Path(".")
+        self.max_database_bytes = None
+        self.redactor = redactor or SecretRedactor()
+        self._subscribers = []
+        self._pool = ConnectionPool(
+            conninfo=database_url,
+            min_size=1,
+            max_size=_postgres_pool_size(),
+            timeout=10,
+            kwargs={"autocommit": True, "connect_timeout": 10, "row_factory": _hybrid_row_factory},
+            configure=_configure_postgres_connection,
+            open=True,
+        )
+        try:
+            self._init_schema()
+        except Exception:
+            self._pool.close()
+            raise
+
+    @contextmanager
+    def _connect(self):
+        try:
+            with self._pool.connection() as connection:
+                yield _PostgresConnection(connection)
+        except self._pool_timeout_error as exc:
+            raise sqlite3.OperationalError("database connection pool is temporarily busy") from exc
+
+    def _init_schema(self) -> None:
+        schema = """
+            CREATE TABLE IF NOT EXISTS blackboard_events (
+                id BIGSERIAL PRIMARY KEY, ts DOUBLE PRECISION NOT NULL,
+                coordination_namespace TEXT, agent_id TEXT NOT NULL, provider TEXT NOT NULL,
+                model TEXT NOT NULL, event_type TEXT NOT NULL, contract_key TEXT,
+                payload_json TEXT NOT NULL, redacted_count INTEGER DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS file_locks (
+                file_path TEXT PRIMARY KEY, agent_id TEXT NOT NULL, intent TEXT NOT NULL,
+                lease_expires_at DOUBLE PRECISION NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS model_history (
+                event_id BIGSERIAL PRIMARY KEY, ts DOUBLE PRECISION NOT NULL, session_id TEXT NOT NULL,
+                task_id TEXT NOT NULL, parent_event_id BIGINT, agent_id TEXT NOT NULL, role TEXT NOT NULL,
+                provider TEXT NOT NULL, auth_mode TEXT NOT NULL, requested_model TEXT NOT NULL,
+                routed_model TEXT NOT NULL, action_type TEXT NOT NULL, summary TEXT NOT NULL,
+                files_touched_json TEXT NOT NULL, diff_stat TEXT NOT NULL, prompt_tokens INTEGER DEFAULT 0,
+                cached_tokens INTEGER DEFAULT 0, completion_tokens INTEGER DEFAULT 0,
+                cost_usd DOUBLE PRECISION DEFAULT 0.0, latency_ms INTEGER DEFAULT 0, status TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS shared_workspace_state (
+                namespace TEXT NOT NULL, run_id TEXT NOT NULL, revision INTEGER NOT NULL,
+                state_json TEXT NOT NULL, updated_at DOUBLE PRECISION NOT NULL,
+                PRIMARY KEY(namespace, run_id)
+            );
+            CREATE TABLE IF NOT EXISTS shared_workspace_artifacts (
+                namespace TEXT NOT NULL, run_id TEXT NOT NULL, task_id TEXT NOT NULL,
+                artifact_path TEXT NOT NULL, content BYTEA NOT NULL, updated_at DOUBLE PRECISION NOT NULL,
+                PRIMARY KEY(namespace, run_id, task_id, artifact_path)
+            );
+            CREATE INDEX IF NOT EXISTS idx_bb_agent ON blackboard_events(agent_id);
+            CREATE INDEX IF NOT EXISTS idx_bb_ts ON blackboard_events(ts);
+            CREATE INDEX IF NOT EXISTS idx_hist_model ON model_history(provider, routed_model);
+            CREATE INDEX IF NOT EXISTS idx_hist_session ON model_history(session_id);
+            CREATE INDEX IF NOT EXISTS idx_workspace_state_updated ON shared_workspace_state(updated_at);
+            CREATE TABLE IF NOT EXISTS coordination_rate_limits (
+                principal TEXT PRIMARY KEY, window_start BIGINT NOT NULL, request_count INTEGER NOT NULL
+            );
+        """
+        with self._connect() as conn:
+            conn.execute("SELECT pg_advisory_lock(hashtextextended('orch-framework-schema', 0))")
+            try:
+                for statement in schema.split(";"):
+                    if statement.strip():
+                        conn.execute(statement)
+                columns = conn.execute(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema=current_schema() AND table_name='blackboard_events'"
+                ).fetchall()
+                if "coordination_namespace" not in {row["column_name"] for row in columns}:
+                    conn.execute("ALTER TABLE blackboard_events ADD COLUMN coordination_namespace TEXT")
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_bb_namespace_id ON blackboard_events(coordination_namespace, id)"
+                )
+                conn.execute(
+                    "UPDATE blackboard_events SET coordination_namespace=split_part(agent_id, '|', 1) "
+                    "WHERE coordination_namespace IS NULL AND position('|' in agent_id)>0 "
+                    "AND split_part(agent_id, '|', 1) ~ '^(repo|workspace):'"
+                )
+            finally:
+                conn.execute("SELECT pg_advisory_unlock(hashtextextended('orch-framework-schema', 0))")
+
+    def _serialize_key(self, conn: Any, key: str) -> None:
+        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", (key,))
+
+    def storage_size_bytes(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute("SELECT pg_database_size(current_database()) AS size").fetchone()
+        return int(row["size"])
+
+    def close(self) -> None:
+        self._pool.close()
+
+
+def _postgres_pool_size() -> int:
+    import os
+
+    value = os.getenv("ORCH_COORDINATION_DATABASE_POOL_SIZE", "16")
+    try:
+        size = int(value)
+    except ValueError as exc:
+        raise ValueError("ORCH_COORDINATION_DATABASE_POOL_SIZE must be an integer") from exc
+    if not 1 <= size <= 128:
+        raise ValueError("ORCH_COORDINATION_DATABASE_POOL_SIZE must be between 1 and 128")
+    return size
+
+
+def _configure_postgres_connection(connection: Any) -> None:
+    connection.execute("SET statement_timeout = 15000")
+    connection.execute("SET lock_timeout = 5000")
+    connection.execute("SET idle_in_transaction_session_timeout = 15000")
