@@ -15,6 +15,11 @@ dist/
 .env.*
 !.env.example
 
+# Remote coordination deployment state and client credentials
+deploy/coordination-secrets/*
+!deploy/coordination-secrets/clients.example.json
+deploy/coordination-data/
+
 # Editor and operating system files
 .idea/
 .vscode/

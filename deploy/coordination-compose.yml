@@ -1,0 +1,50 @@
+services:
+  orch-coordination:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    command: ["coordination", "serve", "--host", "0.0.0.0", "--port", "8766"]
+    environment:
+      ORCH_COORDINATION_TOKEN_FILE: /run/secrets/admin-token
+      ORCH_COORDINATION_CLIENTS_FILE: /run/secrets/clients.json
+      ORCH_COORDINATION_DB: /var/lib/orch/coordination.db
+    secrets:
+      - admin-token
+      - clients
+    volumes:
+      - coordination_data:/var/lib/orch
+    networks:
+      - coordination
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2-alpine
+    environment:
+      CADDY_DOMAIN: ${ORCH_COORDINATION_DOMAIN:?Set ORCH_COORDINATION_DOMAIN to a DNS name pointing to this host}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - coordination
+    depends_on:
+      - orch-coordination
+    restart: unless-stopped
+
+networks:
+  coordination:
+
+volumes:
+  coordination_data:
+  caddy_data:
+  caddy_config:
+
+secrets:
+  admin-token:
+    file: ./coordination-secrets/admin-token.txt
+  clients:
+    file: ./coordination-secrets/clients.json

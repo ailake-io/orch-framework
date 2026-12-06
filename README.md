@@ -70,6 +70,8 @@ orch coordination serve --host 0.0.0.0 --port 8766 \
   --certfile /caminho/fullchain.pem --keyfile /caminho/privkey.pem
 ```
 
+Para hospedar em um servidor Linux, o projeto inclui uma implantação com Docker Compose e Caddy, que emite e renova o certificado TLS automaticamente. Consulte [`deploy/README.md`](deploy/README.md) para configurar DNS, ACL, segredos persistentes e clientes.
+
 Em cada cliente, configure `ORCH_COORDINATION_URL` com a URL HTTPS e um token próprio de pelo menos 32 caracteres. Sem ACL, `ORCH_COORDINATION_TOKEN` continua aceito como token administrativo legado. Para clientes separados, mantenha esse token apenas no servidor e defina `ORCH_COORDINATION_CLIENTS_FILE` com hashes SHA-256 dos tokens dos clientes:
 
 ```json

@@ -297,9 +297,7 @@ def lease_coordinator(repo_root: Path) -> LocalLeaseCoordinator | RemoteLeaseCoo
 def serve_coordination(
     host: str = "127.0.0.1", port: int = 8766, certfile: str | None = None, keyfile: str | None = None
 ) -> None:
-    token = os.getenv("ORCH_COORDINATION_TOKEN", "")
-    if len(token) < 32:
-        raise ValueError("Set ORCH_COORDINATION_TOKEN to a secret of at least 32 characters before starting the service")
+    token = _coordination_service_token()
     acl_path = os.getenv("ORCH_COORDINATION_CLIENTS_FILE", "").strip()
     clients = _load_clients_file(Path(acl_path).expanduser()) if acl_path else []
     if bool(certfile) != bool(keyfile):
@@ -313,6 +311,12 @@ def serve_coordination(
     store = coordination_store()
 
     class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/healthz":
+                self._respond(200, {"status": "ok"})
+            else:
+                self._respond(404, {"error": "not found"})
+
         def do_POST(self) -> None:
             principal = _authenticate(self.headers.get("Authorization", ""), token, clients)
             if principal is None:
@@ -461,6 +465,21 @@ def serve_coordination(
         pass
     finally:
         server.server_close()
+
+
+def _coordination_service_token() -> str:
+    token = os.getenv("ORCH_COORDINATION_TOKEN", "")
+    token_file = os.getenv("ORCH_COORDINATION_TOKEN_FILE", "").strip()
+    if token and token_file:
+        raise ValueError("Set only one of ORCH_COORDINATION_TOKEN or ORCH_COORDINATION_TOKEN_FILE")
+    if token_file:
+        try:
+            token = Path(token_file).expanduser().read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise ValueError(f"cannot read coordination token file '{token_file}': {exc}") from exc
+    if len(token) < 32:
+        raise ValueError("Set ORCH_COORDINATION_TOKEN or ORCH_COORDINATION_TOKEN_FILE to a secret of at least 32 characters")
+    return token
 
 
 def worktree_lease_key(namespace: str, agent_id: str) -> str:
