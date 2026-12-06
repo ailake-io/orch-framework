@@ -275,6 +275,13 @@ class WorkspaceRunner:
             )
 
     async def run(self) -> dict[str, Any]:
+        try:
+            return await self._run()
+        finally:
+            if isinstance(self.coordinator, RemoteLeaseCoordinator):
+                self.coordinator.close()
+
+    async def _run(self) -> dict[str, Any]:
         self.validate_environment()
         if self.distributed:
             return await self._run_distributed()
@@ -765,8 +772,12 @@ def load_run_state(manifest_path: Path, run_id: str) -> tuple[WorkspaceManifest,
     if remote_enabled:
         first_repository = next(iter(manifest.repositories))
         coordinator = lease_coordinator(manifest.repository_path(manifest_path, first_repository))
-        if isinstance(coordinator, RemoteLeaseCoordinator):
-            remote_state = coordinator.get_workspace_state_sync(_workspace_namespace(manifest_path, manifest), run_id)
+        try:
+            if isinstance(coordinator, RemoteLeaseCoordinator):
+                remote_state = coordinator.get_workspace_state_sync(_workspace_namespace(manifest_path, manifest), run_id)
+        finally:
+            if isinstance(coordinator, RemoteLeaseCoordinator):
+                coordinator.close()
     if remote_enabled and remote_state is None:
         raise ValueError(f"remote workspace run '{run_id}' was not found")
     if remote_state is not None:
@@ -979,18 +990,22 @@ def _save_external_state(manifest_path: Path, run_id: str, state: dict[str, Any]
         manifest = WorkspaceManifest.load(manifest_path)
         first_repository = next(iter(manifest.repositories))
         coordinator = lease_coordinator(manifest.repository_path(manifest_path, first_repository))
-        if isinstance(coordinator, RemoteLeaseCoordinator):
-            namespace = _workspace_namespace(manifest_path, manifest)
-            for _attempt in range(12):
-                current = coordinator.get_workspace_state_sync(namespace, run_id)
-                revision = current[0] if current is not None else None
-                try:
-                    coordinator.put_workspace_state_sync(namespace, run_id, state, revision)
-                    break
-                except SharedStateConflict:
-                    continue
-            else:
-                raise RuntimeError("could not persist recovered workspace state after repeated updates")
+        try:
+            if isinstance(coordinator, RemoteLeaseCoordinator):
+                namespace = _workspace_namespace(manifest_path, manifest)
+                for _attempt in range(12):
+                    current = coordinator.get_workspace_state_sync(namespace, run_id)
+                    revision = current[0] if current is not None else None
+                    try:
+                        coordinator.put_workspace_state_sync(namespace, run_id, state, revision)
+                        break
+                    except SharedStateConflict:
+                        continue
+                else:
+                    raise RuntimeError("could not persist recovered workspace state after repeated updates")
+        finally:
+            if isinstance(coordinator, RemoteLeaseCoordinator):
+                coordinator.close()
 
 
 def _workspace_namespace(manifest_path: Path, manifest: WorkspaceManifest) -> str:
@@ -1020,13 +1035,18 @@ def _workspace_operation_lease(manifest_path: Path, run_id: str, operation: str)
         lock_keys.extend((f"{repository_namespace}:integration", f"workspace_{operation}")
                          for repository_namespace in repository_namespaces)
     acquired_keys: list[str] = []
-    for key, intent in lock_keys:
-        acquired, message = asyncio.run(coordinator.acquire(key, owner, intent, 120))
-        if not acquired:
-            for acquired_key in reversed(acquired_keys):
-                asyncio.run(coordinator.release(acquired_key, owner))
-            raise ValueError(f"another workspace merge/recovery operation is active ({message})")
-        acquired_keys.append(key)
+    try:
+        for key, intent in lock_keys:
+            acquired, message = asyncio.run(coordinator.acquire(key, owner, intent, 120))
+            if not acquired:
+                raise ValueError(f"another workspace merge/recovery operation is active ({message})")
+            acquired_keys.append(key)
+    except Exception:
+        for acquired_key in reversed(acquired_keys):
+            asyncio.run(coordinator.release(acquired_key, owner))
+        if isinstance(coordinator, RemoteLeaseCoordinator):
+            coordinator.close()
+        raise
     stop = threading.Event()
     lost = threading.Event()
 
@@ -1056,6 +1076,9 @@ def _workspace_operation_lease(manifest_path: Path, run_id: str, operation: str)
         except Exception:
             if not lost.is_set():
                 raise
+        finally:
+            if isinstance(coordinator, RemoteLeaseCoordinator):
+                coordinator.close()
 
 
 def _ensure_workspace_branch_worktree(

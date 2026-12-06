@@ -11,6 +11,7 @@ from orch.ast_compressor import RepoMapExtractor
 from orch.config import OrchConfig, RoleTarget
 from orch.coordination import (
     CoordinatedBlackboard,
+    RemoteLeaseCoordinator,
     acquire_capacity_slot,
     lease_coordinator,
     repository_namespace,
@@ -108,6 +109,8 @@ class OrchestratorEngine:
 
     def stop_services(self) -> None:
         self.mcp.stop()
+        if isinstance(self.coordinator, RemoteLeaseCoordinator):
+            self.coordinator.close()
 
     def _build_fixed_prefix(self, agent: TaskNode, repo_map: str) -> str:
         """Immutable prefix block designed to maximize provider prompt/prefix caching."""
