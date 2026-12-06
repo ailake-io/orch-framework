@@ -1,0 +1,272 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import yaml
+from pydantic import ValidationError
+
+from orch.workspace import (
+    WorkspaceManifest,
+    WorkspaceRunner,
+    merge_workspace_tasks,
+    load_run_state,
+    render_workspace_status,
+)
+
+
+def git(root: Path, *args: str) -> str:
+    result = subprocess.run(["git", *args], cwd=root, text=True, capture_output=True, check=True)
+    return result.stdout.strip()
+
+
+def make_repo(root: Path) -> None:
+    root.mkdir(parents=True)
+    git(root, "init", "-b", "main")
+    git(root, "config", "user.name", "orch tests")
+    git(root, "config", "user.email", "orch-tests@example.invalid")
+    (root / "source.txt").write_text("initial\n", encoding="utf-8")
+    git(root, "add", ".")
+    git(root, "commit", "-m", "initial")
+    (root / "agents.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "providers": {"openrouter": {"auth": "api_key", "models": {"balanced": "test-model"}}},
+                "routing_policy": {
+                    "roles": {"backend": {"provider": "openrouter", "tier": "balanced"}}
+                },
+                "deployment": {"worktree_pool_size": 2, "mcp_port": 8765},
+                "merge_gate": {"commands": [["python", "-c", "pass"]]},
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    git(root, "add", "agents.yaml")
+    git(root, "commit", "-m", "orch config")
+
+
+def make_manifest(tmp_path: Path) -> Path:
+    repo = tmp_path / "backend"
+    make_repo(repo)
+    path = tmp_path / "orch-workspace.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "max_parallel": 2,
+                "repositories": {"backend": {"path": "backend"}},
+                "tasks": [
+                    {
+                        "id": "contract",
+                        "repository": "backend",
+                        "role": "backend",
+                        "prompt": "Create a contract",
+                        "artifacts": ["openapi.yaml"],
+                    },
+                    {
+                        "id": "consumer",
+                        "repository": "backend",
+                        "role": "backend",
+                        "prompt": "Use the contract",
+                        "depends_on": ["contract"],
+                    },
+                ],
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_workspace_manifest_rejects_dependency_cycles() -> None:
+    with pytest.raises(ValidationError, match="cycle"):
+        WorkspaceManifest.model_validate(
+            {
+                "repositories": {"api": {"path": "../api"}},
+                "tasks": [
+                    {"id": "one", "repository": "api", "role": "backend", "prompt": "one", "depends_on": ["two"]},
+                    {"id": "two", "repository": "api", "role": "backend", "prompt": "two", "depends_on": ["one"]},
+                ],
+            }
+        )
+
+
+def test_workspace_manifest_rejects_unsafe_artifact_paths() -> None:
+    with pytest.raises(ValidationError, match="safe relative path"):
+        WorkspaceManifest.model_validate(
+            {
+                "repositories": {"api": {"path": "../api"}},
+                "tasks": [
+                    {
+                        "id": "publish",
+                        "repository": "api",
+                        "role": "backend",
+                        "prompt": "publish",
+                        "artifacts": ["../../secrets.env"],
+                    }
+                ],
+            }
+        )
+
+
+def test_workspace_runs_dependencies_and_shares_redacted_artifacts(monkeypatch, tmp_path: Path) -> None:
+    manifest_path = make_manifest(tmp_path)
+    contexts: dict[str, str] = {}
+    started: list[str] = []
+    bases: dict[str, str | None] = {}
+
+    class FakeEngine:
+        def __init__(self, repo_root, config):
+            self.repo_root = repo_root
+            self.config = config
+
+        def start_services(self):
+            return None
+
+        def stop_services(self):
+            return None
+
+        async def dispatch_workspace_task(self, *, task_id, agent_id, role, objective, shared_context, base_branch):
+            started.append(task_id.split("-")[-1])
+            contexts[task_id.split("-")[-1]] = shared_context
+            bases[task_id.split("-")[-1]] = base_branch
+            worktree = self.repo_root / ".orch" / "worktrees" / agent_id
+            worktree.mkdir(parents=True, exist_ok=True)
+            if task_id.endswith("-contract"):
+                (worktree / "openapi.yaml").write_text('api_key: "sk-ant-' + "A" * 30 + '"\npaths: {}\n', encoding="utf-8")
+            return SimpleNamespace(status="MERGE_READY", last_summary=f"Completed {objective}", last_error="")
+
+    monkeypatch.setattr("orch.workspace.OrchestratorEngine", FakeEngine)
+    runner = WorkspaceRunner(manifest_path)
+    state = asyncio.run(runner.run())
+
+    assert state["status"] == "ready_for_review"
+    assert started.index("contract") < started.index("consumer")
+    assert "[REDACTED:GENERIC_SECRET_ASSIGNMENT]" in contexts["consumer"]
+    assert "sk-ant-" not in contexts["consumer"]
+    assert state["tasks"]["contract"]["branch"].startswith("ai/w-")
+    assert state["tasks"]["contract"]["gate_passed"] is True
+    saved_artifact = runner.run_dir / state["tasks"]["contract"]["artifacts"][0]
+    assert "sk-ant-" not in saved_artifact.read_text(encoding="utf-8")
+    assert "consumer" in render_workspace_status(state)
+    assert bases["contract"] is None
+    assert bases["consumer"] == state["tasks"]["contract"]["branch"]
+
+
+def test_workspace_failure_blocks_dependent_tasks(monkeypatch, tmp_path: Path) -> None:
+    manifest_path = make_manifest(tmp_path)
+
+    class FakeEngine:
+        def __init__(self, repo_root, config):
+            self.repo_root = repo_root
+
+        def start_services(self):
+            return None
+
+        def stop_services(self):
+            return None
+
+        async def dispatch_workspace_task(self, *, task_id, **kwargs):
+            return SimpleNamespace(status="ERROR", last_summary="", last_error="gate failed")
+
+    monkeypatch.setattr("orch.workspace.OrchestratorEngine", FakeEngine)
+    state = asyncio.run(WorkspaceRunner(manifest_path).run())
+
+    assert state["status"] == "completed_with_failures"
+    assert state["tasks"]["contract"]["status"] == "error"
+    assert state["tasks"]["consumer"]["status"] == "blocked"
+
+
+def test_independent_workspace_tasks_run_in_parallel(monkeypatch, tmp_path: Path) -> None:
+    manifest_path = make_manifest(tmp_path)
+    manifest_data = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+    manifest_data["tasks"][0].pop("artifacts")
+    manifest_data["tasks"][1].pop("depends_on")
+    manifest_path.write_text(yaml.safe_dump(manifest_data), encoding="utf-8")
+    active = 0
+    maximum = 0
+
+    class FakeEngine:
+        def __init__(self, repo_root, config):
+            pass
+
+        def start_services(self):
+            return None
+
+        def stop_services(self):
+            return None
+
+        async def dispatch_workspace_task(self, **kwargs):
+            nonlocal active, maximum
+            active += 1
+            maximum = max(maximum, active)
+            await asyncio.sleep(0.03)
+            active -= 1
+            return SimpleNamespace(status="MERGE_READY", last_summary="ok", last_error="")
+
+    monkeypatch.setattr("orch.workspace.OrchestratorEngine", FakeEngine)
+    state = asyncio.run(WorkspaceRunner(manifest_path).run())
+
+    assert state["status"] == "ready_for_review"
+    assert maximum == 2
+
+
+def test_workspace_merge_requires_prerequisites_and_merges_in_order(monkeypatch, tmp_path: Path) -> None:
+    manifest_path = make_manifest(tmp_path)
+    runner = WorkspaceRunner(manifest_path)
+    runner.run_dir.mkdir(parents=True)
+    state = {
+        "version": 1,
+        "run_id": runner.run_id,
+        "manifest_sha256": hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
+        "repository_paths": {"backend": str((tmp_path / "backend").resolve())},
+        "status": "ready_for_review",
+        "tasks": {
+            "contract": {"repository": "backend", "status": "merge_ready", "branch": f"ai/w-{runner.run_id[:8]}-contract"},
+            "consumer": {"repository": "backend", "status": "merge_ready", "branch": f"ai/w-{runner.run_id[:8]}-consumer"},
+        },
+    }
+    runner.state_path.write_text(json.dumps(state), encoding="utf-8")
+    calls: list[str] = []
+
+    class FakeManager:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def merge_branch(self, branch):
+            calls.append(branch)
+            return True, "gate passed and merged"
+
+    monkeypatch.setattr("orch.workspace.WorktreeManager", FakeManager)
+    with pytest.raises(ValueError, match="prerequisite"):
+        merge_workspace_tasks(manifest_path, runner.run_id, ["consumer"])
+
+    messages = merge_workspace_tasks(manifest_path, runner.run_id, ["consumer", "contract"])
+    assert calls == [
+        f"ai/w-{runner.run_id[:8]}-contract",
+        f"ai/w-{runner.run_id[:8]}-consumer",
+    ]
+    assert all(message.startswith("MERGED") for message in messages)
+
+
+def test_workspace_run_rejects_manifest_changes(tmp_path: Path) -> None:
+    manifest_path = make_manifest(tmp_path)
+    runner = WorkspaceRunner(manifest_path)
+    runner.run_dir.mkdir(parents=True)
+    state = {
+        "run_id": runner.run_id,
+        "manifest_sha256": hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
+        "repository_paths": {"backend": str((tmp_path / "backend").resolve())},
+        "tasks": {"contract": {}, "consumer": {}},
+    }
+    runner.state_path.write_text(json.dumps(state), encoding="utf-8")
+    manifest_path.write_text(manifest_path.read_text(encoding="utf-8") + "\n# changed after run\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="does not match"):
+        load_run_state(manifest_path, runner.run_id)

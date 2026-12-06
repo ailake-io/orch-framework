@@ -80,10 +80,17 @@ class WorktreeManager:
         task_id: str,
         mcp_url: str,
         resume_existing: bool = False,
+        base_branch: str | None = None,
     ) -> WorktreeSlot:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", agent_id):
             raise ValueError(f"Invalid agent ID for worktree: {agent_id!r}")
-        base_branch = await self.ensure_repo_initialized()
+        integration_branch = await self.ensure_repo_initialized()
+        checkout_base = base_branch or integration_branch
+        if base_branch:
+            valid_code, _, valid_err = await self._git("check-ref-format", "--branch", base_branch)
+            exists_code, _, exists_err = await self._git("show-ref", "--verify", "--quiet", f"refs/heads/{base_branch}")
+            if valid_code != 0 or exists_code != 0:
+                raise ValueError(f"Invalid or missing base branch '{base_branch}': {valid_err or exists_err}")
         self.base_dir.mkdir(parents=True, exist_ok=True)
         wt_path = self.base_dir / agent_id
         worktrees_root = self.base_dir.resolve()
@@ -95,7 +102,7 @@ class WorktreeManager:
         branch_name = f"ai/{agent_id}"
 
         if not resolved_wt_path.exists():
-            code, out, err = await self._git("worktree", "add", "-B", branch_name, str(wt_path), base_branch)
+            code, out, err = await self._git("worktree", "add", "-B", branch_name, str(wt_path), checkout_base)
         else:
             dirty, dirty_reason = await self._worktree_has_user_changes(resolved_wt_path)
             if dirty:
@@ -109,7 +116,7 @@ class WorktreeManager:
             preserve_unmerged_branch = False
             if branch_code == 0:
                 ancestor_code, _, ancestor_err = await self._git(
-                    "merge-base", "--is-ancestor", branch_name, base_branch
+                    "merge-base", "--is-ancestor", branch_name, checkout_base
                 )
                 if ancestor_code == 1:
                     if not resume_existing:
@@ -124,7 +131,7 @@ class WorktreeManager:
             elif branch_code != 1:
                 raise RuntimeError(f"Unable to inspect agent branch '{branch_name}': {branch_err}")
             if not preserve_unmerged_branch:
-                code, out, err = await self._git("checkout", "-B", branch_name, base_branch, cwd=resolved_wt_path)
+                code, out, err = await self._git("checkout", "-B", branch_name, checkout_base, cwd=resolved_wt_path)
             else:
                 code, out, err = 0, "", ""
         if code != 0:

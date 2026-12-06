@@ -159,6 +159,9 @@ class SharedMCPServer:
                 self.wfile.write(resp)
 
         self._server = ThreadingHTTPServer((self.host, self.port), Handler)
+        # Port 0 lets short-lived workspace task engines run MCP side by side
+        # without racing for the repository's normal fixed MCP port.
+        self.port = int(self._server.server_address[1])
         self._thread = Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
 
