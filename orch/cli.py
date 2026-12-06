@@ -18,6 +18,7 @@ from orch.workspace import (
     generate_workspace_plan,
     load_run_state,
     merge_workspace_tasks,
+    recover_workspace_merge,
     render_workspace_status,
 )
 
@@ -153,7 +154,10 @@ def main() -> None:
     workspace_sub = workspace_p.add_subparsers(dest="workspace_command", required=True)
     workspace_run = workspace_sub.add_parser("run", help="Run workspace tasks from a YAML manifest")
     workspace_run.add_argument("--manifest", default="orch-workspace.yaml", help="Workspace manifest path")
-    workspace_run.add_argument("--resume", metavar="RUN_ID", help="Resume failed or interrupted tasks from a previous run")
+    run_identity = workspace_run.add_mutually_exclusive_group()
+    run_identity.add_argument("--run-id", metavar="RUN_ID", help="Use a chosen 12-character id so other workers can join this run")
+    run_identity.add_argument("--resume", metavar="RUN_ID", help="Join or resume a shared workspace run")
+    workspace_run.add_argument("--worker-slots", type=int, default=1, help="Maximum tasks this worker claims at once (distributed mode)")
     workspace_plan = workspace_sub.add_parser("plan", help="Generate a reviewable task DAG with the configured triage model")
     workspace_plan.add_argument("--manifest", default="orch-workspace.yaml", help="Workspace manifest path with repository paths")
     workspace_plan.add_argument("--goal", required=True, help="Goal to decompose across repositories")
@@ -169,6 +173,10 @@ def main() -> None:
     workspace_ui = workspace_sub.add_parser("ui", help="Review task status and branch diffs in the workspace TUI")
     workspace_ui.add_argument("--manifest", default="orch-workspace.yaml", help="Workspace manifest path")
     workspace_ui.add_argument("--run-id", required=True, help="12-character workspace run id")
+    workspace_recover = workspace_sub.add_parser("recover", help="Reconcile merges interrupted by a process exit")
+    workspace_recover.add_argument("--manifest", default="orch-workspace.yaml", help="Workspace manifest path")
+    workspace_recover.add_argument("--run-id", required=True, help="12-character workspace run id")
+    workspace_recover.add_argument("--rollback", action="store_true", help="Roll back a verified local merge commit when HEAD is still exactly that commit")
 
     hist_p = sub.add_parser("history", help="Inspect per-model execution history")
     hist_p.add_argument("--by-model", action="store_true", help="Aggregate tokens, cost, and actions per model")
@@ -202,7 +210,12 @@ def main() -> None:
         try:
             if args.workspace_command == "run":
                 state = asyncio.run(
-                    WorkspaceRunner(manifest_path, run_id=args.resume, resume=bool(args.resume)).run()
+                    WorkspaceRunner(
+                        manifest_path,
+                        run_id=args.run_id or args.resume,
+                        resume=bool(args.resume),
+                        worker_slots=args.worker_slots,
+                    ).run()
                 )
                 print(render_workspace_status(state))
                 print(f"Run details: {manifest_path.resolve().parent / '.orch' / 'workspace-runs' / state['run_id'] / 'run.json'}")
@@ -237,6 +250,9 @@ def main() -> None:
                 except ImportError as exc:
                     raise ValueError("workspace UI requires the optional dependency: python -m pip install 'orch-ai[tui]'") from exc
                 WorkspaceTUI(manifest_path, args.run_id).run()
+            elif args.workspace_command == "recover":
+                for message in recover_workspace_merge(manifest_path, args.run_id, rollback=args.rollback):
+                    print(message)
         except (OSError, ValueError, RuntimeError) as exc:
             parser.error(str(exc))
         return

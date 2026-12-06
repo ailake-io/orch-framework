@@ -18,6 +18,7 @@ from orch.workspace import (
     generate_workspace_plan,
     merge_workspace_tasks,
     load_run_state,
+    recover_workspace_merge,
     render_workspace_status,
 )
 
@@ -354,6 +355,7 @@ def test_workspace_merge_requires_prerequisites_and_merges_in_order(monkeypatch,
     class FakeManager:
         def __init__(self, *args, **kwargs):
             self.head = "initial-head"
+            self.base_dir = tmp_path / "fake-worktrees"
 
         async def _git(self, *args):
             if args[0] == "status":
@@ -422,6 +424,7 @@ def test_workspace_merge_rolls_back_prior_local_integration_on_later_failure(mon
             self.repo = Path(repo_root).name
             self.head = f"{self.repo}-base"
             self.resets: list[str] = []
+            self.base_dir = tmp_path / f"{self.repo}-worktrees"
 
         async def _git(self, *args):
             if args[0] == "status":
@@ -457,6 +460,52 @@ def test_workspace_merge_rolls_back_prior_local_integration_on_later_failure(mon
     assert managers["backend"].resets == ["backend-base"]
     assert final_state["tasks"]["api"]["status"] == "merge_ready"
     assert final_state["tasks"]["web"]["status"] == "merge_failed"
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+def test_workspace_recovery_reconciles_interrupted_merge(tmp_path: Path, rollback: bool) -> None:
+    manifest_path = make_manifest(tmp_path)
+    repo = tmp_path / "backend"
+    base_head = git(repo, "rev-parse", "HEAD")
+    run_id = "a1b2c3d4e5f6"
+    task_id = "contract"
+    branch = f"ai/w-{run_id[:8]}-{task_id}"
+    git(repo, "checkout", "-b", branch)
+    (repo / "recovery.txt").write_text("merged before crash\n", encoding="utf-8")
+    git(repo, "add", "recovery.txt")
+    git(repo, "commit", "-m", "task output")
+    git(repo, "checkout", "main")
+    git(repo, "merge", "--no-ff", branch, "-m", f"merge: integrate {branch} via orch Merge Gate")
+    merge_head = git(repo, "rev-parse", "HEAD")
+
+    run_dir = tmp_path / ".orch" / "workspace-runs" / run_id
+    run_dir.mkdir(parents=True)
+    state = {
+        "run_id": run_id,
+        "manifest_sha256": hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
+        "repository_paths": {"backend": str(repo.resolve())},
+        "tasks": {
+            "contract": {"repository": "backend", "status": "merging", "branch": branch},
+            "consumer": {"repository": "backend", "status": "pending", "branch": None},
+        },
+        "merge_journal": [{
+            "task_id": task_id, "repository": "backend", "branch": branch,
+            "original_head": base_head, "status": "started", "merge_head": None,
+        }],
+    }
+    (run_dir / "run.json").write_text(json.dumps(state), encoding="utf-8")
+
+    messages = recover_workspace_merge(manifest_path, run_id, rollback=rollback)
+
+    _, _, recovered = load_run_state(manifest_path, run_id)
+    if rollback:
+        assert git(repo, "rev-parse", "HEAD") == base_head
+        assert recovered["tasks"][task_id]["status"] == "merge_ready"
+        assert any(message.startswith("ROLLED BACK contract") for message in messages)
+    else:
+        assert git(repo, "rev-parse", "HEAD") == merge_head
+        assert recovered["tasks"][task_id]["status"] == "merged"
+        assert any(message.startswith("RECOVERED contract") for message in messages)
 
 
 def test_workspace_run_rejects_manifest_changes(tmp_path: Path) -> None:

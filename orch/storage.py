@@ -34,6 +34,10 @@ class HistoryRecord:
     parent_event_id: int | None = None
 
 
+class SharedStateConflict(RuntimeError):
+    """Raised when a compare-and-swap update used a stale workspace revision."""
+
+
 class BlackboardStore:
     """SQLite WAL state store for shared Blackboard events, file locks, and per-model history."""
 
@@ -97,6 +101,25 @@ class BlackboardStore:
                     cost_usd REAL DEFAULT 0.0,
                     latency_ms INTEGER DEFAULT 0,
                     status TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS shared_workspace_state (
+                    namespace TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    state_json TEXT NOT NULL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY(namespace, run_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS shared_workspace_artifacts (
+                    namespace TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    task_id TEXT NOT NULL,
+                    artifact_path TEXT NOT NULL,
+                    content BLOB NOT NULL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY(namespace, run_id, task_id, artifact_path)
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_bb_agent ON blackboard_events(agent_id);
@@ -295,6 +318,68 @@ class BlackboardStore:
             }
         )
         return hist_id
+
+    def prune_history(self, retention_days: int) -> int:
+        cutoff = time.time() - retention_days * 86400
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM model_history WHERE ts < ?", (cutoff,))
+            return cur.rowcount
+
+    def get_shared_workspace_state(self, namespace: str, run_id: str) -> tuple[int, dict[str, Any]] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT revision, state_json FROM shared_workspace_state WHERE namespace=? AND run_id=?",
+                (namespace, run_id),
+            ).fetchone()
+        if row is None:
+            return None
+        return int(row["revision"]), json.loads(row["state_json"])
+
+    def put_shared_workspace_state(
+        self, namespace: str, run_id: str, state: dict[str, Any], expected_revision: int | None
+    ) -> int:
+        encoded = json.dumps(state, ensure_ascii=False)
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT revision FROM shared_workspace_state WHERE namespace=? AND run_id=?",
+                (namespace, run_id),
+            ).fetchone()
+            actual_revision = int(row["revision"]) if row else None
+            if actual_revision != expected_revision:
+                conn.execute("ROLLBACK")
+                raise SharedStateConflict(f"workspace state changed (expected revision {expected_revision}, found {actual_revision})")
+            revision = (actual_revision or 0) + 1
+            conn.execute(
+                """INSERT INTO shared_workspace_state(namespace,run_id,revision,state_json,updated_at)
+                   VALUES(?,?,?,?,?) ON CONFLICT(namespace,run_id) DO UPDATE SET
+                   revision=excluded.revision,state_json=excluded.state_json,updated_at=excluded.updated_at""",
+                (namespace, run_id, revision, encoded, time.time()),
+            )
+            conn.execute("COMMIT")
+        return revision
+
+    def put_shared_workspace_artifact(
+        self, namespace: str, run_id: str, task_id: str, artifact_path: str, content: bytes
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """INSERT INTO shared_workspace_artifacts(namespace,run_id,task_id,artifact_path,content,updated_at)
+                   VALUES(?,?,?,?,?,?) ON CONFLICT(namespace,run_id,task_id,artifact_path) DO UPDATE SET
+                   content=excluded.content,updated_at=excluded.updated_at""",
+                (namespace, run_id, task_id, artifact_path, content, time.time()),
+            )
+
+    def get_shared_workspace_artifact(
+        self, namespace: str, run_id: str, task_id: str, artifact_path: str
+    ) -> bytes | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """SELECT content FROM shared_workspace_artifacts
+                   WHERE namespace=? AND run_id=? AND task_id=? AND artifact_path=?""",
+                (namespace, run_id, task_id, artifact_path),
+            ).fetchone()
+        return bytes(row["content"]) if row else None
 
     def query_history(self, limit: int = 100) -> list[dict[str, Any]]:
         with self._connect() as conn:

@@ -66,7 +66,7 @@ class SecurityConfig(BaseModel):
 class HistoryConfig(BaseModel):
     enabled: bool = True
     track_diffs: bool = True
-    retention_days: int = 90
+    retention_days: int = Field(default=90, ge=1, le=36500)
 
 
 class MergeGateConfig(BaseModel):
