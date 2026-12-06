@@ -50,7 +50,7 @@ providers:
 routing_policy:
   triage_router:
     provider: "gemini"
-    tier: "fast"                 # identifica o evento; não executa triagem LLM
+    tier: "fast"                 # usado por `orch workspace plan`; `orch run` não faz planejamento LLM automático
   overflow_to_openrouter: true   # Transborda automaticamente se CLI atingir rate limit (429)
 
   roles:

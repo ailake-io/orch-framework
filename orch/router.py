@@ -9,7 +9,14 @@ from pathlib import Path
 
 from orch.ast_compressor import RepoMapExtractor
 from orch.config import OrchConfig, RoleTarget
-from orch.coordination import lease_coordinator, repository_namespace, worktree_lease_key
+from orch.coordination import (
+    CoordinatedBlackboard,
+    RemoteLeaseCoordinator,
+    acquire_capacity_slot,
+    lease_coordinator,
+    repository_namespace,
+    worktree_lease_key,
+)
 from orch.drivers import HybridAgentDriver
 from orch.mcp_server import SharedMCPServer
 from orch.storage import BlackboardStore, HistoryRecord
@@ -30,6 +37,7 @@ class TaskNode:
     auth_mode: str = ""
     branch: str = ""
     base_branch: str | None = None
+    resume_worktree: bool = False
     tokens_total: int = 0
     cached_tokens: int = 0
     cost_usd: float = 0.0
@@ -51,6 +59,11 @@ class OrchestratorEngine:
         self.store = BlackboardStore(self.repo_root / config.deployment.db_path)
         self.coordinator = lease_coordinator(self.repo_root)
         self.coordination_namespace = repository_namespace(self.repo_root)
+        self.blackboard = (
+            CoordinatedBlackboard(self.store, self.coordinator, self.coordination_namespace)
+            if isinstance(self.coordinator, RemoteLeaseCoordinator)
+            else self.store
+        )
         self.wt_manager = WorktreeManager(
             self.repo_root,
             pool_size=config.deployment.worktree_pool_size,
@@ -59,7 +72,7 @@ class OrchestratorEngine:
             blocked_commands=config.security.blocked_commands,
         )
         self.mcp = SharedMCPServer(
-            store=self.store,
+            store=self.blackboard,
             repo_root=self.repo_root,
             host=config.deployment.mcp_host,
             port=config.deployment.mcp_port,
@@ -120,7 +133,7 @@ class OrchestratorEngine:
                 node.status = "ERROR"
                 node.last_error = message
             try:
-                self.store.publish_event(
+                self.blackboard.publish_event(
                     agent_id="orchestrator",
                     provider="system",
                     model="system",
@@ -132,7 +145,7 @@ class OrchestratorEngine:
             return [f"{node.agent_id}: {message}" for node in self.agents.values()]
 
         # Publish initial shared task envelope to Blackboard
-        self.store.publish_event(
+        self.blackboard.publish_event(
             agent_id="triage-router",
             provider=self.config.routing_policy.triage_router.provider,
             model=self.config.resolve_model(
@@ -163,7 +176,7 @@ class OrchestratorEngine:
                 node.status = "ERROR"
                 node.last_error = f"{type(outcome).__name__}: {outcome}"
                 try:
-                    self.store.publish_event(
+                    self.blackboard.publish_event(
                         agent_id=node.agent_id,
                         provider=node.provider,
                         model=node.model,
@@ -186,6 +199,7 @@ class OrchestratorEngine:
         objective: str,
         shared_context: str = "",
         base_branch: str | None = None,
+        resume_worktree: bool = False,
     ) -> TaskNode:
         """Run one explicitly assigned workspace task in this repository."""
         target = self.config.routing_policy.roles.get(role)
@@ -204,6 +218,7 @@ class OrchestratorEngine:
             auth_mode=auth_mode,
             branch=f"ai/{agent_id}",
             base_branch=base_branch,
+            resume_worktree=resume_worktree,
         )
         self.agents[agent_id] = node
         repo_map = self.repo_mapper.build_repo_map(self.repo_root)
@@ -229,7 +244,7 @@ class OrchestratorEngine:
         if node.agent_id in self._active_agents:
             reason = "Agent already has an active task; retry after it finishes."
             try:
-                self.store.publish_event(
+                self.blackboard.publish_event(
                     agent_id=node.agent_id,
                     provider=node.provider,
                     model=node.model,
@@ -250,7 +265,7 @@ class OrchestratorEngine:
             reason = f"Could not reach the worktree coordination service; task was not started ({type(exc).__name__}: {exc})."
             node.last_error = reason
             try:
-                self.store.publish_event(
+                self.blackboard.publish_event(
                     agent_id=node.agent_id,
                     provider=node.provider,
                     model=node.model,
@@ -263,7 +278,7 @@ class OrchestratorEngine:
         if not acquired:
             reason = f"Agent worktree is already in use by another orch process ({lock_message})."
             try:
-                self.store.publish_event(
+                self.blackboard.publish_event(
                     agent_id=node.agent_id,
                     provider=node.provider,
                     model=node.model,
@@ -276,12 +291,21 @@ class OrchestratorEngine:
 
         self._active_agents.add(node.agent_id)
         turn_task: asyncio.Task[None] | None = None
+        capacity_task: asyncio.Task[None] | None = None
+        capacity_key: str | None = None
+        capacity_owner = f"{lock_owner}:capacity"
 
         async def maintain_lease() -> None:
             while True:
                 await asyncio.sleep(30)
                 if not await self.coordinator.renew(lock_path, lock_owner, ttl_seconds=120):
-                    return
+                    raise RuntimeError("Lost the cross-process worktree lease")
+
+        async def maintain_capacity() -> None:
+            while True:
+                await asyncio.sleep(30)
+                if not await self.coordinator.renew(capacity_key, capacity_owner, ttl_seconds=120):
+                    raise RuntimeError("Lost the process-shared execution capacity lease")
 
         lease_task: asyncio.Task[None] = asyncio.create_task(maintain_lease())
         try:
@@ -292,6 +316,13 @@ class OrchestratorEngine:
                 await asyncio.sleep(0.3)
             node.status = "QUEUED"
             async with self._worktree_semaphore:
+                capacity_key = await acquire_capacity_slot(
+                    self.coordinator,
+                    self.coordination_namespace,
+                    capacity_owner,
+                    self.config.deployment.worktree_pool_size,
+                )
+                capacity_task = asyncio.create_task(maintain_capacity())
                 if shared_context is None and node.base_branch is None:
                     implementation = self._run_agent_turn_impl(
                         node, repo_map, extra_instruction, continue_session, objective
@@ -308,21 +339,25 @@ class OrchestratorEngine:
                     )
                 turn_task = asyncio.create_task(implementation)
                 done, _ = await asyncio.wait(
-                    {turn_task, lease_task}, return_when=asyncio.FIRST_COMPLETED
+                    {turn_task, lease_task, capacity_task}, return_when=asyncio.FIRST_COMPLETED
                 )
-                if lease_task in done:
+                if lease_task in done or capacity_task in done:
                     turn_task.cancel()
                     await asyncio.gather(turn_task, return_exceptions=True)
+                    if capacity_task in done:
+                        capacity_task.result()
                     raise RuntimeError("Lost the cross-process worktree lease; stopped this task for safety.")
                 lease_task.cancel()
+                capacity_task.cancel()
                 await asyncio.gather(lease_task, return_exceptions=True)
+                await asyncio.gather(capacity_task, return_exceptions=True)
                 await turn_task
         except Exception as exc:
             message = f"{type(exc).__name__}: {exc}"
             node.status = "ERROR"
             node.last_error = message
             try:
-                self.store.publish_event(
+                self.blackboard.publish_event(
                     agent_id=node.agent_id,
                     provider=node.provider,
                     model=node.model,
@@ -349,16 +384,21 @@ class OrchestratorEngine:
                 logger.exception("Could not persist failure for agent %s", node.agent_id)
             return message
         finally:
-            for task in (turn_task, lease_task):
+            for task in (turn_task, lease_task, capacity_task):
                 if task is not None and not task.done():
                     task.cancel()
-            pending = [task for task in (turn_task, lease_task) if task is not None]
+            pending = [task for task in (turn_task, lease_task, capacity_task) if task is not None]
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
             try:
                 await self.coordinator.release(lock_path, lock_owner)
             except Exception:
                 logger.exception("Could not release lease for agent %s; it will expire automatically", node.agent_id)
+            if capacity_key:
+                try:
+                    await self.coordinator.release(capacity_key, capacity_owner)
+                except Exception:
+                    logger.exception("Could not release capacity lease for agent %s", node.agent_id)
             self._active_agents.discard(node.agent_id)
         return node.last_error if node.status == "ERROR" else None
 
@@ -393,12 +433,12 @@ class OrchestratorEngine:
             routed_model=model,
             task_id=node.task_id,
             mcp_url=self.mcp.url,
-            resume_existing=continue_session,
+            resume_existing=continue_session or node.resume_worktree,
             base_branch=base_branch,
         )
         node.branch = slot.branch
 
-        deltas = self.store.get_delta_events(node.last_seen_event_id, exclude_agent=node.agent_id)
+        deltas = self.blackboard.get_delta_events(node.last_seen_event_id, exclude_agent=node.agent_id)
         if deltas:
             node.last_seen_event_id = max(d["id"] for d in deltas)
 
@@ -478,7 +518,7 @@ class OrchestratorEngine:
         summary_snippet = result.output_text[:280].replace("\n", " ")
         summary_snippet, _ = self.store.redactor.redact(summary_snippet)
         node.last_summary = summary_snippet
-        self.store.publish_event(
+        self.blackboard.publish_event(
             agent_id=node.agent_id,
             provider=result.provider,
             model=result.routed_model,

@@ -9,7 +9,8 @@ from pathlib import Path
 import httpx
 import pytest
 
-from orch.coordination import RemoteLeaseCoordinator, serve_coordination
+from orch.coordination import CoordinatedBlackboard, RemoteLeaseCoordinator, serve_coordination
+from orch.storage import BlackboardStore
 
 
 def test_coordination_service_refuses_public_plain_http(monkeypatch, tmp_path: Path) -> None:
@@ -59,6 +60,16 @@ def test_remote_coordination_service_authenticates_and_serializes_leases(tmp_pat
             assert not other_acquired
             assert "worker-a" in message
             assert await service.renew(key, "worker-a", 120)
+
+            local_store = BlackboardStore(tmp_path / "client.db")
+            shared = CoordinatedBlackboard(local_store, service, "repo:" + "a" * 24)
+            shared.publish_event("agent-a", "provider", "model", "contract_published", {"schema": "ok"})
+            events = shared.get_delta_events(0)
+            assert len(events) == 1
+            assert events[0]["agent_id"] == "agent-a"
+            assert events[0]["payload"] == {"schema": "ok"}
+            isolated = CoordinatedBlackboard(local_store, service, "repo:" + "b" * 24)
+            assert isolated.get_delta_events(0) == []
 
             unauthorized = RemoteLeaseCoordinator(f"http://127.0.0.1:{port}", "x" * 40)
             with pytest.raises(httpx.HTTPStatusError) as exc_info:
