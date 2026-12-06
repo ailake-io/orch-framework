@@ -295,7 +295,11 @@ def lease_coordinator(repo_root: Path) -> LocalLeaseCoordinator | RemoteLeaseCoo
 
 
 def serve_coordination(
-    host: str = "127.0.0.1", port: int = 8766, certfile: str | None = None, keyfile: str | None = None
+    host: str = "127.0.0.1",
+    port: int = 8766,
+    certfile: str | None = None,
+    keyfile: str | None = None,
+    trusted_proxy: bool = False,
 ) -> None:
     token = _coordination_service_token()
     acl_path = os.getenv("ORCH_COORDINATION_CLIENTS_FILE", "").strip()
@@ -306,8 +310,8 @@ def serve_coordination(
         loopback = ipaddress.ip_address(host).is_loopback
     except ValueError:
         loopback = host.lower() == "localhost"
-    if not loopback and not certfile:
-        raise ValueError("The coordination service only binds to loopback without TLS certificates")
+    if not loopback and not certfile and not trusted_proxy:
+        raise ValueError("A non-loopback bind requires TLS certificates or the explicit --trusted-proxy option")
     store = coordination_store()
 
     class Handler(BaseHTTPRequestHandler):

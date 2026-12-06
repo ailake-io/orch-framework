@@ -19,8 +19,38 @@ def test_coordination_service_refuses_public_plain_http(monkeypatch, tmp_path: P
     monkeypatch.setenv("ORCH_COORDINATION_TOKEN", "test-coordination-secret-token-123456")
     monkeypatch.setenv("ORCH_COORDINATION_DB", str(tmp_path / "server.db"))
 
-    with pytest.raises(ValueError, match="only binds to loopback without TLS"):
+    with pytest.raises(ValueError, match="requires TLS certificates or the explicit --trusted-proxy option"):
         serve_coordination(host="0.0.0.0", port=8766)
+
+
+def test_coordination_service_allows_explicit_trusted_proxy_and_token_file(
+    monkeypatch, tmp_path: Path
+) -> None:
+    token_file = tmp_path / "admin-token.txt"
+    token_file.write_text("trusted-proxy-token-secret-1234567890\n", encoding="utf-8")
+    monkeypatch.delenv("ORCH_COORDINATION_TOKEN", raising=False)
+    monkeypatch.setenv("ORCH_COORDINATION_TOKEN_FILE", str(token_file))
+    monkeypatch.delenv("ORCH_COORDINATION_CLIENTS_FILE", raising=False)
+    monkeypatch.setenv("ORCH_COORDINATION_DB", str(tmp_path / "server.db"))
+    bound_addresses: list[tuple[str, int]] = []
+
+    class FakeServer:
+        server_port = 8766
+
+        def __init__(self, address, _handler) -> None:
+            bound_addresses.append(address)
+
+        def serve_forever(self) -> None:
+            return
+
+        def server_close(self) -> None:
+            return
+
+    monkeypatch.setattr("orch.coordination.ThreadingHTTPServer", FakeServer)
+
+    serve_coordination(host="0.0.0.0", port=8766, trusted_proxy=True)
+
+    assert bound_addresses == [("0.0.0.0", 8766)]
 
 
 def test_remote_coordination_service_authenticates_and_serializes_leases(tmp_path: Path) -> None:

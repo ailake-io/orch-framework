@@ -1,6 +1,6 @@
 # Serviço remoto de coordenação
 
-Este Compose sobe o serviço de coordenação e um proxy Caddy com HTTPS automático. Ele persiste o banco SQLite em um volume Docker, mantém o servidor HTTP privado na rede do Compose e expõe somente as portas 80/443 do proxy.
+Este Compose sobe o serviço de coordenação e um proxy Caddy com HTTPS automático. Ele persiste o banco SQLite em um volume Docker, mantém o servidor HTTP em uma rede interna acessível apenas pelo Caddy e expõe somente as portas 80/443 do proxy. A opção `--trusted-proxy` libera o bind HTTP dentro dessa rede privada; não publique a porta 8766 no host.
 
 ## Requisitos do host
 

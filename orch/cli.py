@@ -145,6 +145,10 @@ def main() -> None:
     serve_p.add_argument("--port", type=int, default=8766)
     serve_p.add_argument("--certfile")
     serve_p.add_argument("--keyfile")
+    serve_p.add_argument(
+        "--trusted-proxy", action="store_true",
+        help="Allow HTTP on a private interface when a trusted reverse proxy provides HTTPS",
+    )
 
     run_p = sub.add_parser("run", help="Run a development task (TUI or one-shot --headless)")
     run_p.add_argument("prompt", nargs="?", default=None, help="Development task prompt")
@@ -198,7 +202,10 @@ def main() -> None:
         return
 
     if args.command == "coordination" and args.coordination_command == "serve":
-        serve_coordination(host=args.host, port=args.port, certfile=args.certfile, keyfile=args.keyfile)
+        serve_coordination(
+            host=args.host, port=args.port, certfile=args.certfile, keyfile=args.keyfile,
+            trusted_proxy=args.trusted_proxy,
+        )
         return
 
     if args.command == "history":
