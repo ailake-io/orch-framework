@@ -285,8 +285,14 @@ def test_workspace_tui_renders_persisted_tasks(tmp_path: Path) -> None:
         "repository_paths": {"backend": str((tmp_path / "backend").resolve())},
         "status": "ready_for_review",
         "tasks": {
-            "contract": {"repository": "backend", "status": "merge_ready", "branch": None},
-            "consumer": {"repository": "backend", "status": "pending", "branch": None},
+            "contract": {
+                "repository": "backend", "role": "backend", "status": "merge_ready", "branch": None,
+                "gate_passed": True, "summary": "Contract created", "attempts": 1,
+            },
+            "consumer": {
+                "repository": "backend", "role": "backend", "status": "pending", "branch": None,
+                "gate_passed": False, "error": "Waiting for contract", "attempts": 0,
+            },
         },
     }
     runner.state_path.write_text(json.dumps(state), encoding="utf-8")
@@ -296,6 +302,19 @@ def test_workspace_tui_renders_persisted_tasks(tmp_path: Path) -> None:
         async with app.run_test() as pilot:
             await pilot.pause()
             assert app.query_one("#workspace-table").row_count == 2
+            assert "1/2 ready" in str(app.query_one("#workspace-status")._Static__content)
+            assert "50% complete" in str(app.query_one("#workspace-progress")._Static__content)
+            assert app.selected_task_id == "contract"
+            assert "Task: contract" in app._selected_details_text
+            assert "Result: Contract created" in app._selected_details_text
+
+            state["tasks"]["contract"].update({"status": "error", "gate_passed": False, "error": "Gate failed"})
+            runner.state_path.write_text(json.dumps(state), encoding="utf-8")
+            await pilot.pause(1.7)
+            assert "0/2 ready" in str(app.query_one("#workspace-status")._Static__content)
+            assert "0 running" in str(app.query_one("#workspace-status")._Static__content)
+            assert "1 failed" in str(app.query_one("#workspace-status")._Static__content)
+            assert "Error: Gate failed" in app._selected_details_text
 
     asyncio.run(scenario())
 
