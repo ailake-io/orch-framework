@@ -69,6 +69,38 @@ def test_pending_agent_branch_is_preserved_on_new_task(tmp_path: Path) -> None:
     assert "VALUE = 2" in (slot.path / "src" / "module.py").read_text(encoding="utf-8")
 
 
+def test_dependent_worktree_can_start_from_prerequisite_branch(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    make_repo(repo)
+    manager = WorktreeManager(repo, merge_gate=MergeGateConfig(commands=[[sys.executable, "-c", "pass"]]))
+    first = asyncio.run(
+        manager.provision_slot(
+            agent_id="task-one",
+            provider="openrouter",
+            requested_model="model-a",
+            routed_model="model-a",
+            task_id="task-one",
+            mcp_url="http://127.0.0.1:8765/mcp",
+        )
+    )
+    (first.path / "src" / "module.py").write_text("VALUE = 2\n", encoding="utf-8")
+    asyncio.run(manager.commit_agent_changes(first, "first task", "openrouter", "model-a", "model-a", "task-one"))
+
+    second = asyncio.run(
+        manager.provision_slot(
+            agent_id="task-two",
+            provider="openrouter",
+            requested_model="model-a",
+            routed_model="model-a",
+            task_id="task-two",
+            mcp_url="http://127.0.0.1:8765/mcp",
+            base_branch=first.branch,
+        )
+    )
+
+    assert "VALUE = 2" in (second.path / "src" / "module.py").read_text(encoding="utf-8")
+
+
 def test_explicit_continuation_keeps_pending_branch(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     make_repo(repo)

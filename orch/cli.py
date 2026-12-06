@@ -13,6 +13,7 @@ from orch.history import HistoryReporter
 from orch.router import OrchestratorEngine
 from orch.storage import BlackboardStore
 from orch.worktree_manager import WorktreeManager
+from orch.workspace import WorkspaceRunner, load_run_state, merge_workspace_tasks, render_workspace_status
 
 
 def _suggest_merge_checks(repo_root: Path) -> list[list[str]]:
@@ -142,6 +143,18 @@ def main() -> None:
     run_p.add_argument("prompt", nargs="?", default=None, help="Development task prompt")
     run_p.add_argument("--headless", action="store_true", help="Run one task without the TUI")
 
+    workspace_p = sub.add_parser("workspace", help="Coordinate a dependency graph across Git repositories")
+    workspace_sub = workspace_p.add_subparsers(dest="workspace_command", required=True)
+    workspace_run = workspace_sub.add_parser("run", help="Run workspace tasks from a YAML manifest")
+    workspace_run.add_argument("--manifest", default="orch-workspace.yaml", help="Workspace manifest path")
+    workspace_status = workspace_sub.add_parser("status", help="Show results and branches for a workspace run")
+    workspace_status.add_argument("--manifest", default="orch-workspace.yaml", help="Workspace manifest path")
+    workspace_status.add_argument("--run-id", required=True, help="12-character workspace run id")
+    workspace_merge = workspace_sub.add_parser("merge", help="Merge selected run branches after re-running each Merge Gate")
+    workspace_merge.add_argument("--manifest", default="orch-workspace.yaml", help="Workspace manifest path")
+    workspace_merge.add_argument("--run-id", required=True, help="12-character workspace run id")
+    workspace_merge.add_argument("tasks", nargs="+", help="Task ids to merge in dependency order")
+
     hist_p = sub.add_parser("history", help="Inspect per-model execution history")
     hist_p.add_argument("--by-model", action="store_true", help="Aggregate tokens, cost, and actions per model")
     hist_p.add_argument("--export", choices=["md", "json"], default=None, help="Export full audit changelog")
@@ -167,6 +180,29 @@ def main() -> None:
 
     if args.command == "history":
         cmd_history(repo_root, by_model=args.by_model, export_fmt=args.export)
+        return
+
+    if args.command == "workspace":
+        manifest_path = Path(args.manifest).expanduser()
+        try:
+            if args.workspace_command == "run":
+                state = asyncio.run(WorkspaceRunner(manifest_path).run())
+                print(render_workspace_status(state))
+                print(f"Run details: {manifest_path.resolve().parent / '.orch' / 'workspace-runs' / state['run_id'] / 'run.json'}")
+                if state["status"] == "completed_with_failures":
+                    raise SystemExit(1)
+            elif args.workspace_command == "status":
+                _, _, state = load_run_state(manifest_path, args.run_id)
+                print(render_workspace_status(state))
+            elif args.workspace_command == "merge":
+                for message in merge_workspace_tasks(manifest_path, args.run_id, args.tasks):
+                    print(message)
+                _, _, state = load_run_state(manifest_path, args.run_id)
+                print(render_workspace_status(state))
+                if any(item["status"] == "merge_failed" for item in state["tasks"].values()):
+                    raise SystemExit(1)
+        except (OSError, ValueError, RuntimeError) as exc:
+            parser.error(str(exc))
         return
 
     prompt = getattr(args, "prompt", None) or (" ".join(unknown) if unknown else None)

@@ -78,6 +78,18 @@ Veja [exemplos executáveis](examples/README.md) para configuração, Blackboard
 
 Se o Merge Gate falhar, o branch é preservado. Corrija e faça commit das mudanças no worktree do agente; depois use `/gate <agente>` para repetir as verificações e `/merge <agente>` para integrar. Para pedir ao agente que continue explicitamente nesse branch, use `@<agente> <instrução>`. Uma nova tarefa normal não redefine branches ainda não integrados nem worktrees com alterações locais, para não descartar trabalho pendente.
 
+## Workspace com vários repositórios
+
+Para coordenar backend, frontend e outros repositórios, crie um manifesto `orch-workspace.yaml` com os caminhos, tarefas e dependências. O exemplo [`orch-workspace.example.yaml`](orch-workspace.example.yaml) pode ser copiado e ajustado. Cada tarefa escolhe um papel existente no `agents.yaml` do repositório e pode declarar arquivos em `artifacts`; esses arquivos só são compartilhados com tarefas dependentes depois que o Merge Gate passar.
+
+```bash
+orch workspace run --manifest orch-workspace.yaml
+orch workspace status --manifest orch-workspace.yaml --run-id <id>
+orch workspace merge --manifest orch-workspace.yaml --run-id <id> backend-contract frontend-integration
+```
+
+O executor cria um worktree e uma branch próprios por tarefa, executa tarefas independentes em paralelo dentro do run respeitando `max_parallel` e o limite de cada repositório, e salva resultados em `.orch/workspace-runs/<id>/`. Em tarefas dependentes no mesmo repositório, o novo worktree parte da branch da tarefa predecessora; declare no máximo uma dependência direta do mesmo repositório. Entre repositórios, o compartilhamento de arquivos ocorre somente pelos `artifacts` declarados. O plano é escrito no manifesto; o `orch` não o decompõe automaticamente por IA. Mantenha o manifesto sem alterações entre `run`, `status` e `merge`; o hash e os caminhos dos repositórios são conferidos antes de reutilizar o estado. O comando `workspace merge` integra na ordem das dependências e roda novamente o Merge Gate de cada branch. Merges entre repositórios não são atômicos: se uma integração falhar, as anteriores permanecem registradas e o restante pode ser retomado depois de corrigir o problema.
+
 ## Provedores e permissões
 
 Para autenticação por API, os agentes recebem ferramentas limitadas a listar, ler e escrever arquivos no próprio worktree. O jail bloqueia caminhos externos, metadados Git/Orch e arquivos de credenciais, e o redator remove segredos detectados antes de enviar conteúdo lido ao provedor. Essas ferramentas de API não executam comandos de shell; os comandos de qualidade são definidos pelo operador em `merge_gate.commands`.

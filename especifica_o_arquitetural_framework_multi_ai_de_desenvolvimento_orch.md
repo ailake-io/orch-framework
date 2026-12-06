@@ -8,9 +8,9 @@
 
 ### Estado do código neste repositório
 
-O código atual oferece TUI e modo headless, configuração por `agents.yaml`, roteamento por papéis configurados, worktree por agente, drivers para CLIs e APIs, Blackboard SQLite, histórico por turno, Merge Gate e coordenação de leases local/remota. O servidor MCP é local e não possui autenticação própria; por padrão escuta em loopback.
+O código atual oferece TUI e modo headless, configuração por `agents.yaml`, roteamento por papéis configurados, worktree por agente/tarefa, drivers para CLIs e APIs, Blackboard SQLite, histórico por turno, Merge Gate, coordenação de leases local/remota e execução declarativa de DAGs entre vários repositórios via `orch workspace`. O servidor MCP é local e não possui autenticação própria; por padrão escuta em loopback.
 
-São itens de arquitetura-alvo, ainda não disponíveis como descritos abaixo: decomposição dinâmica por modelo em DAG, contratos especulativos automáticos, `tree-sitter`, sincronização seletiva após merge, backend PostgreSQL/Redis, painel Web, API/webhooks, OpenTelemetry e filtros de histórico por arquivo/modelo na CLI. A coordenação remota implementada cobre leases de worktree, não distribui o orquestrador nem o Blackboard.
+São itens de arquitetura-alvo, ainda não disponíveis como descritos abaixo: decomposição dinâmica por modelo em DAG, contratos especulativos automáticos, `tree-sitter`, sincronização seletiva após merge, backend PostgreSQL/Redis, painel Web, API/webhooks, OpenTelemetry e filtros de histórico por arquivo/modelo na CLI. O DAG multi-repositório é declarado pelo operador; o `orch` não inventa o plano nem sincroniza repositórios por um commit atômico. A coordenação remota implementada cobre leases de worktree, não distribui o orquestrador nem o Blackboard.
 
 ---
 
@@ -231,3 +231,13 @@ PostgreSQL/Redis, API/Webhooks, workers efêmeros em Kubernetes, mTLS/JWT e Open
 3. **Execução:** Cada turno adquire lease, provisiona ou retoma worktree, recebe objetivo/deltas, chama o driver configurado e cria commit quando há alterações. Um turno por agente/worktree é permitido por vez.
 4. **Supervisão:** A TUI mostra estado, tokens/custos reportados, eventos, histórico recente e diff. O operador pode enviar diretivas, trocar rotas, pausar/retomar e solicitar `/gate` ou `/merge` conforme estado do agente.
 5. **Verificação e integração:** O Merge Gate executa `git diff --check` e os comandos configurados. O operador integra pela TUI, selecionando `MERGE_READY` e usando `Ctrl+M` ou o comando `/merge <agente>`. `orch history` lista/exporta registros; `orch clean` pré-visualiza a limpeza e `orch clean --apply` aplica somente a remoção segura.
+
+## 10. Execução Declarativa Multi-repositório
+
+`orch workspace run --manifest orch-workspace.yaml` valida os repositórios Git, papéis e grafo acíclico de tarefas. Cada tarefa usa o papel escolhido no `agents.yaml` do seu repositório e recebe worktree/branch únicos. Tarefas sem dependências pendentes podem executar em paralelo dentro do run, limitadas por `max_parallel` e pelo `deployment.worktree_pool_size` de cada projeto.
+
+Uma tarefa pode declarar arquivos de saída em `artifacts`. Depois de passar pelo Merge Gate, esses arquivos são validados dentro do worktree, redigidos contra segredos e guardados no diretório do run. Tarefas dependentes recebem apenas os artefatos declarados pelas dependências diretas como contexto de referência. O relatório e o estado ficam em `.orch/workspace-runs/<run-id>/` relativo ao manifesto.
+
+Para dependências dentro do mesmo repositório, o worktree filho parte da branch predecessora e herda seus commits; cada tarefa pode ter no máximo uma dependência direta no mesmo repositório, permitindo formar uma cadeia. Entre repositórios, o código não é copiado; somente artefatos declarados são passados no contexto. A decomposição do objetivo em tarefas continua explícita no manifesto.
+
+`orch workspace merge --manifest orch-workspace.yaml --run-id <id> <task-id>...` respeita a ordem das dependências e repete o Merge Gate antes de cada integração. O hash do manifesto e os caminhos resolvidos dos repositórios são conferidos; mantenha o manifesto igual durante revisão e integração. A integração entre repositórios não é atômica; falhas parciais ficam registradas e as tarefas já integradas permanecem no respectivo repositório.

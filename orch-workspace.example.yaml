@@ -1,0 +1,28 @@
+# Copie este arquivo para orch-workspace.yaml e ajuste os caminhos, papéis e tarefas.
+version: 1
+max_parallel: 4
+
+repositories:
+  backend:
+    path: ../backend
+  frontend:
+    path: ../frontend
+
+tasks:
+  - id: backend-contract
+    repository: backend
+    role: architect_and_backend
+    prompt: >-
+      Implemente o endpoint de pedidos e atualize o contrato OpenAPI.
+      Mantenha a compatibilidade com os endpoints existentes.
+    artifacts:
+      - openapi.yaml
+
+  - id: frontend-integration
+    repository: frontend
+    role: frontend_and_codebase_scan
+    depends_on:
+      - backend-contract
+    prompt: >-
+      Implemente a tela de pedidos consumindo o contrato OpenAPI fornecido
+      pela tarefa de backend.
