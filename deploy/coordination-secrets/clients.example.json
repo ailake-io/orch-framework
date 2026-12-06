@@ -1,0 +1,10 @@
+{
+  "clients": [
+    {
+      "id": "worker-example",
+      "token_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "namespaces": ["repo:*", "workspace:*"],
+      "permissions": ["leases", "blackboard", "workspace"]
+    }
+  ]
+}

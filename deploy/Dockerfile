@@ -10,7 +10,8 @@ COPY tests ./tests
 
 RUN pip install --no-cache-dir -e ".[dev]"
 RUN groupadd --gid 1000 orch && useradd --uid 1000 --gid 1000 --create-home --shell /usr/sbin/nologin orch \
-    && chown -R orch:orch /workspace
+    && mkdir -p /var/lib/orch \
+    && chown -R orch:orch /workspace /var/lib/orch
 
 USER orch
 
