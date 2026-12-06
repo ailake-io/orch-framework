@@ -128,3 +128,46 @@ def test_worktree_lease_is_shared_between_clones_of_same_remote(tmp_path: Path, 
 
     asyncio.run(scenario())
 
+
+def test_repository_capacity_is_shared_between_engine_instances(tmp_path: Path, monkeypatch) -> None:
+    async def scenario() -> None:
+        monkeypatch.setenv("ORCH_COORDINATION_DB", str(tmp_path / "shared-capacity.db"))
+        first = make_engine(tmp_path)
+        second = make_engine(tmp_path)
+        first_entered = asyncio.Event()
+        release_first = asyncio.Event()
+        second_entered = asyncio.Event()
+        active = 0
+        maximum = 0
+
+        async def hold_first(node, *args, **kwargs):
+            nonlocal active, maximum
+            active += 1
+            maximum = max(maximum, active)
+            first_entered.set()
+            await release_first.wait()
+            active -= 1
+            node.status = "MERGE_READY"
+
+        async def start_second(node, *args, **kwargs):
+            nonlocal active, maximum
+            active += 1
+            maximum = max(maximum, active)
+            second_entered.set()
+            node.status = "MERGE_READY"
+            active -= 1
+
+        first._run_agent_turn_impl = hold_first
+        second._run_agent_turn_impl = start_second
+        first_task = asyncio.create_task(first.run_agent_turn(first.agents["alpha"]))
+        await first_entered.wait()
+        second_task = asyncio.create_task(second.run_agent_turn(second.agents["beta"]))
+        await asyncio.sleep(0.1)
+        assert not second_entered.is_set()
+        release_first.set()
+        assert await asyncio.gather(first_task, second_task) == [None, None]
+        assert second_entered.is_set()
+        assert maximum == 1
+
+    asyncio.run(scenario())
+

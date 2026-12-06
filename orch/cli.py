@@ -13,7 +13,13 @@ from orch.history import HistoryReporter
 from orch.router import OrchestratorEngine
 from orch.storage import BlackboardStore
 from orch.worktree_manager import WorktreeManager
-from orch.workspace import WorkspaceRunner, load_run_state, merge_workspace_tasks, render_workspace_status
+from orch.workspace import (
+    WorkspaceRunner,
+    generate_workspace_plan,
+    load_run_state,
+    merge_workspace_tasks,
+    render_workspace_status,
+)
 
 
 def _suggest_merge_checks(repo_root: Path) -> list[list[str]]:
@@ -147,6 +153,12 @@ def main() -> None:
     workspace_sub = workspace_p.add_subparsers(dest="workspace_command", required=True)
     workspace_run = workspace_sub.add_parser("run", help="Run workspace tasks from a YAML manifest")
     workspace_run.add_argument("--manifest", default="orch-workspace.yaml", help="Workspace manifest path")
+    workspace_run.add_argument("--resume", metavar="RUN_ID", help="Resume failed or interrupted tasks from a previous run")
+    workspace_plan = workspace_sub.add_parser("plan", help="Generate a reviewable task DAG with the configured triage model")
+    workspace_plan.add_argument("--manifest", default="orch-workspace.yaml", help="Workspace manifest path with repository paths")
+    workspace_plan.add_argument("--goal", required=True, help="Goal to decompose across repositories")
+    workspace_plan.add_argument("--repository", help="Repository whose triage_router plans the DAG")
+    workspace_plan.add_argument("--output", help="Output plan path; defaults to orch-workspace.generated.yaml")
     workspace_status = workspace_sub.add_parser("status", help="Show results and branches for a workspace run")
     workspace_status.add_argument("--manifest", default="orch-workspace.yaml", help="Workspace manifest path")
     workspace_status.add_argument("--run-id", required=True, help="12-character workspace run id")
@@ -154,6 +166,9 @@ def main() -> None:
     workspace_merge.add_argument("--manifest", default="orch-workspace.yaml", help="Workspace manifest path")
     workspace_merge.add_argument("--run-id", required=True, help="12-character workspace run id")
     workspace_merge.add_argument("tasks", nargs="+", help="Task ids to merge in dependency order")
+    workspace_ui = workspace_sub.add_parser("ui", help="Review task status and branch diffs in the workspace TUI")
+    workspace_ui.add_argument("--manifest", default="orch-workspace.yaml", help="Workspace manifest path")
+    workspace_ui.add_argument("--run-id", required=True, help="12-character workspace run id")
 
     hist_p = sub.add_parser("history", help="Inspect per-model execution history")
     hist_p.add_argument("--by-model", action="store_true", help="Aggregate tokens, cost, and actions per model")
@@ -186,11 +201,26 @@ def main() -> None:
         manifest_path = Path(args.manifest).expanduser()
         try:
             if args.workspace_command == "run":
-                state = asyncio.run(WorkspaceRunner(manifest_path).run())
+                state = asyncio.run(
+                    WorkspaceRunner(manifest_path, run_id=args.resume, resume=bool(args.resume)).run()
+                )
                 print(render_workspace_status(state))
                 print(f"Run details: {manifest_path.resolve().parent / '.orch' / 'workspace-runs' / state['run_id'] / 'run.json'}")
                 if state["status"] == "completed_with_failures":
                     raise SystemExit(1)
+            elif args.workspace_command == "plan":
+                output_path, info = asyncio.run(
+                    generate_workspace_plan(
+                        manifest_path,
+                        args.goal,
+                        planner_repository=args.repository,
+                        output_path=Path(args.output).expanduser() if args.output else None,
+                    )
+                )
+                print(
+                    f"Plan written to {output_path} using {info['provider']}/{info['model']} "
+                    f"({info['task_count']} tasks, ${info['cost_usd']:.4f}). Review it before running."
+                )
             elif args.workspace_command == "status":
                 _, _, state = load_run_state(manifest_path, args.run_id)
                 print(render_workspace_status(state))
@@ -201,6 +231,12 @@ def main() -> None:
                 print(render_workspace_status(state))
                 if any(item["status"] == "merge_failed" for item in state["tasks"].values()):
                     raise SystemExit(1)
+            elif args.workspace_command == "ui":
+                try:
+                    from orch.workspace_tui import WorkspaceTUI
+                except ImportError as exc:
+                    raise ValueError("workspace UI requires the optional dependency: python -m pip install 'orch-ai[tui]'") from exc
+                WorkspaceTUI(manifest_path, args.run_id).run()
         except (OSError, ValueError, RuntimeError) as exc:
             parser.error(str(exc))
         return

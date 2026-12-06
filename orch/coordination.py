@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import ipaddress
@@ -99,6 +100,76 @@ class RemoteLeaseCoordinator:
     async def release(self, key: str, owner: str) -> None:
         await self._request("release", key=key, owner=owner)
 
+    def blackboard_publish(self, namespace: str, agent_id: str, provider: str, model: str,
+                           event_type: str, payload: dict[str, Any], contract_key: str | None = None) -> int:
+        result = self._request_sync(
+            "/v1/blackboard/publish", namespace=namespace, agent_id=agent_id, provider=provider,
+            model=model, event_type=event_type, payload=payload, contract_key=contract_key,
+        )
+        return int(result["event_id"])
+
+    def blackboard_events(self, namespace: str, last_seen_id: int, exclude_agent: str | None = None) -> list[dict[str, Any]]:
+        result = self._request_sync(
+            "/v1/blackboard/read", namespace=namespace, last_seen_id=last_seen_id,
+            exclude_agent=exclude_agent,
+        )
+        return result["events"]
+
+    def _request_sync(self, path: str, **payload: Any) -> dict[str, Any]:
+        with httpx.Client(timeout=10.0) as client:
+            response = client.post(
+                f"{self.base_url}{path}", json=payload,
+                headers={"Authorization": f"Bearer {self.token}"},
+            )
+            response.raise_for_status()
+            return response.json()
+
+
+class CoordinatedBlackboard:
+    """Use remote shared events while keeping file locks local to the checkout."""
+
+    def __init__(self, local_store: BlackboardStore, coordinator: RemoteLeaseCoordinator, namespace: str) -> None:
+        self.local_store = local_store
+        self.coordinator = coordinator
+        self.namespace = namespace
+        self.redactor = local_store.redactor
+
+    def acquire_lock(self, file_path: str, agent_id: str, intent: str, ttl_seconds: int = 120) -> tuple[bool, str]:
+        return self.local_store.acquire_lock(file_path, agent_id, intent, ttl_seconds)
+
+    def release_lock(self, file_path: str, agent_id: str) -> None:
+        self.local_store.release_lock(file_path, agent_id)
+
+    def publish_event(self, agent_id: str, provider: str, model: str, event_type: str,
+                      payload: dict[str, Any], contract_key: str | None = None) -> int:
+        clean_json, _count = self.redactor.redact(json.dumps(payload, ensure_ascii=False))
+        clean_payload = json.loads(clean_json)
+        return self.coordinator.blackboard_publish(
+            self.namespace, agent_id, provider, model, event_type, clean_payload, contract_key
+        )
+
+    def get_delta_events(self, last_seen_id: int, exclude_agent: str | None = None) -> list[dict[str, Any]]:
+        return self.coordinator.blackboard_events(self.namespace, last_seen_id, exclude_agent)
+
+
+async def acquire_capacity_slot(
+    coordinator: LocalLeaseCoordinator | RemoteLeaseCoordinator,
+    namespace: str,
+    owner: str,
+    capacity: int,
+    *,
+    ttl_seconds: int = 120,
+    retry_seconds: float = 0.5,
+) -> str:
+    """Wait for a process-shared execution slot scoped to a repository."""
+    keys = [f"{namespace}:capacity-slot:{index}" for index in range(max(1, capacity))]
+    while True:
+        for key in keys:
+            acquired, _message = await coordinator.acquire(key, owner, "execution_capacity", ttl_seconds)
+            if acquired:
+                return key
+        await asyncio.sleep(retry_seconds)
+
 
 def lease_coordinator(repo_root: Path) -> LocalLeaseCoordinator | RemoteLeaseCoordinator:
     remote_url = os.getenv("ORCH_COORDINATION_URL", "").strip()
@@ -138,14 +209,58 @@ def serve_coordination(
             if not hmac.compare_digest(actual_auth, expected_auth):
                 self._respond(401, {"error": "unauthorized"})
                 return
-            if self.path not in {"/v1/leases/acquire", "/v1/leases/renew", "/v1/leases/release"}:
+            if self.path not in {
+                "/v1/leases/acquire", "/v1/leases/renew", "/v1/leases/release",
+                "/v1/blackboard/publish", "/v1/blackboard/read",
+            }:
                 self._respond(404, {"error": "not found"})
                 return
             try:
                 size = int(self.headers.get("Content-Length", "0"))
-                if size < 1 or size > 16384:
+                if size < 1 or size > 1_048_576:
                     raise ValueError("invalid request size")
                 payload = json.loads(self.rfile.read(size))
+                if self.path == "/v1/blackboard/publish":
+                    namespace = _valid_namespace(payload.get("namespace"))
+                    agent_id = _valid_text(payload.get("agent_id"), "agent_id", 128)
+                    provider = _valid_text(payload.get("provider", "unknown"), "provider", 80)
+                    model = _valid_text(payload.get("model", "unknown"), "model", 160)
+                    event_type = _valid_text(payload.get("event_type"), "event_type", 80)
+                    event_payload = payload.get("payload")
+                    if not isinstance(event_payload, dict):
+                        raise ValueError("payload must be a JSON object")
+                    raw_payload = json.dumps(event_payload, ensure_ascii=False)
+                    if len(raw_payload.encode("utf-8")) > 512 * 1024:
+                        raise ValueError("Blackboard payload exceeds the 512 KiB limit")
+                    contract_key = payload.get("contract_key")
+                    if contract_key is not None and not isinstance(contract_key, str):
+                        raise ValueError("contract_key must be text or null")
+                    event_id = store.publish_event(
+                        f"{namespace}|{agent_id}", provider, model, event_type, event_payload,
+                        contract_key[:256] if contract_key else None,
+                    )
+                    self._respond(200, {"event_id": event_id})
+                    return
+                if self.path == "/v1/blackboard/read":
+                    namespace = _valid_namespace(payload.get("namespace"))
+                    last_seen_id = payload.get("last_seen_id", 0)
+                    if not isinstance(last_seen_id, int) or last_seen_id < 0:
+                        raise ValueError("last_seen_id must be a non-negative integer")
+                    exclude_agent = payload.get("exclude_agent")
+                    prefix = f"{namespace}|"
+                    events = store.get_delta_events(last_seen_id)
+                    scoped = []
+                    for event in events:
+                        stored_agent = event["agent_id"]
+                        if not stored_agent.startswith(prefix):
+                            continue
+                        agent_id = stored_agent[len(prefix):]
+                        if exclude_agent and agent_id == exclude_agent:
+                            continue
+                        event["agent_id"] = agent_id
+                        scoped.append(event)
+                    self._respond(200, {"events": scoped})
+                    return
                 key, owner = payload["key"], payload["owner"]
                 if not isinstance(key, str) or not key.startswith("repo:") or len(key) > 512:
                     raise ValueError("invalid lease key")
@@ -203,6 +318,18 @@ def _valid_ttl(value: Any) -> int:
     if not 30 <= ttl <= 3600:
         raise ValueError("ttl_seconds must be an integer between 30 and 3600")
     return ttl
+
+
+def _valid_namespace(value: Any) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"repo:[a-f0-9]{24}", value):
+        raise ValueError("invalid coordination namespace")
+    return value
+
+
+def _valid_text(value: Any, field: str, limit: int) -> str:
+    if not isinstance(value, str) or not value.strip() or len(value) > limit:
+        raise ValueError(f"{field} must be non-empty text of at most {limit} characters")
+    return value.strip()
 
 
 def _normalize_remote(remote: str) -> str:

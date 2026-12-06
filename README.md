@@ -63,14 +63,14 @@ orch run --headless "Sua tarefa"
 
 O banco fica no estado do usuário; `ORCH_COORDINATION_DB` pode apontar para outro caminho persistente. O serviço local usa HTTP somente em `127.0.0.1`/`localhost`; isso não permite acesso de outras máquinas.
 
-Para coordenar máquinas diferentes, execute o serviço em um host acessível pela rede e use HTTPS com certificado confiável. Você pode terminar TLS em um proxy que encaminhe para o serviço em `127.0.0.1`, ou fornecer certificados diretamente ao serviço:
+Para coordenar máquinas diferentes, execute o serviço em um host acessível pela rede e use HTTPS com certificado confiável. O serviço compartilha leases e eventos do Blackboard entre clones da mesma namespace. Você pode terminar TLS em um proxy que encaminhe para o serviço em `127.0.0.1`, ou fornecer certificados diretamente ao serviço:
 
 ```bash
 orch coordination serve --host 0.0.0.0 --port 8766 \
   --certfile /caminho/fullchain.pem --keyfile /caminho/privkey.pem
 ```
 
-Em cada cliente, configure `ORCH_COORDINATION_URL` com a URL HTTPS e `ORCH_COORDINATION_TOKEN` com o mesmo segredo de pelo menos 32 caracteres. Use o mesmo `ORCH_COORDINATION_NAMESPACE` se as URLs `origin` dos clones forem diferentes. O serviço autentica as requisições, aceita leases com TTL entre 30 e 3600 segundos e os leases expiram se um cliente cair. Sem certificados, o servidor recusa binds fora de loopback. Para encerrar o serviço em primeiro plano, use `Ctrl+C`.
+Em cada cliente, configure `ORCH_COORDINATION_URL` com a URL HTTPS e `ORCH_COORDINATION_TOKEN` com o mesmo segredo de pelo menos 32 caracteres. Use o mesmo `ORCH_COORDINATION_NAMESPACE` se as URLs `origin` dos clones forem diferentes. O serviço autentica as requisições, aceita leases com TTL entre 30 e 3600 segundos e os leases expiram se um cliente cair. Os eventos remotos do Blackboard são marcados pela namespace para evitar mistura acidental entre repositórios; a namespace não substitui autenticação por cliente. Locks de arquivo e histórico de modelos continuam locais a cada clone. Sem certificados, o servidor recusa binds fora de loopback. Para encerrar o serviço em primeiro plano, use `Ctrl+C`.
 
 Para inspecionar worktrees antigos, rode `orch clean` (somente prévia). `orch clean --apply` remove apenas branches `ai/*` já integradas e worktrees limpos sem lease ativo; mudanças pendentes ou arquivos de configuração runtime alterados são mantidos.
 
@@ -84,11 +84,16 @@ Para coordenar backend, frontend e outros repositórios, crie um manifesto `orch
 
 ```bash
 orch workspace run --manifest orch-workspace.yaml
+orch workspace run --manifest orch-workspace.yaml --resume <id>
+orch workspace plan --manifest orch-workspace.yaml --goal "Implementar autenticação ponta a ponta"
 orch workspace status --manifest orch-workspace.yaml --run-id <id>
 orch workspace merge --manifest orch-workspace.yaml --run-id <id> backend-contract frontend-integration
+orch workspace ui --manifest orch-workspace.yaml --run-id <id>
 ```
 
-O executor cria um worktree e uma branch próprios por tarefa, executa tarefas independentes em paralelo dentro do run respeitando `max_parallel` e o limite de cada repositório, e salva resultados em `.orch/workspace-runs/<id>/`. Em tarefas dependentes no mesmo repositório, o novo worktree parte da branch da tarefa predecessora; declare no máximo uma dependência direta do mesmo repositório. Entre repositórios, o compartilhamento de arquivos ocorre somente pelos `artifacts` declarados. O plano é escrito no manifesto; o `orch` não o decompõe automaticamente por IA. Mantenha o manifesto sem alterações entre `run`, `status` e `merge`; o hash e os caminhos dos repositórios são conferidos antes de reutilizar o estado. O comando `workspace merge` integra na ordem das dependências e roda novamente o Merge Gate de cada branch. Merges entre repositórios não são atômicos: se uma integração falhar, as anteriores permanecem registradas e o restante pode ser retomado depois de corrigir o problema.
+O executor cria um worktree e uma branch próprios por tarefa, executa tarefas independentes em paralelo dentro do run respeitando `max_parallel` e o limite compartilhado por processo/host, e salva resultados em `.orch/workspace-runs/<id>/`. `--resume` repete tarefas com falha ou interrompidas no mesmo host e manifesto. O comando `plan` usa o `triage_router` configurado para produzir um manifesto separado, que deve ser revisado antes da execução. A UI Textual permite acompanhar tarefas, inspecionar diffs e integrar uma tarefa com seus pré-requisitos (`Ctrl+M`); instale `orch-ai[tui]` para usá-la.
+
+Em tarefas dependentes no mesmo repositório, o novo worktree parte da branch da tarefa predecessora; declare no máximo uma dependência direta do mesmo repositório. Entre repositórios, o compartilhamento de arquivos ocorre somente pelos `artifacts` declarados. Mantenha o manifesto sem alterações entre `run`, `status` e `merge`; o hash e os caminhos dos repositórios são conferidos antes de reutilizar o estado. Antes de integrar, o comando `workspace merge` valida todos os Merge Gates e worktrees. Se uma integração posterior falhar, ele tenta reverter os merges locais desta execução apenas quando o HEAD ainda é o commit esperado e o repositório permanece limpo. Essa recuperação é registrada no estado, mas não é uma transação Git atômica: revise qualquer `ROLLBACK SKIPPED` ou `ROLLBACK FAILED` antes de continuar. O estado da DAG e os worktrees continuam locais ao host; a coordenação remota compartilha leases/capacidade e eventos do Blackboard, mas ainda não permite que máquinas diferentes assumam tarefas pendentes do mesmo workspace run.
 
 ## Provedores e permissões
 
