@@ -45,6 +45,12 @@ def make_remote_repository(remote: Path, worker_one: Path, worker_two: Path) -> 
     subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
     git(seed, "remote", "add", "origin", str(remote))
     git(seed, "push", "-u", "origin", "main")
+    subprocess.run(
+        ["git", "symbolic-ref", "HEAD", "refs/heads/main"],
+        cwd=remote,
+        check=True,
+        capture_output=True,
+    )
     for checkout in (worker_one, worker_two):
         checkout.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(["git", "clone", str(remote), str(checkout)], check=True, capture_output=True)
