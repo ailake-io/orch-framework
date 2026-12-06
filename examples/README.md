@@ -93,10 +93,13 @@ Os exemplos de API acima não substituem o fluxo normal do CLI:
 | `orch history` | Lista histórico; `--by-model`, `--export md` e `--export json` alteram a visualização. |
 | `orch clean` | Mostra worktrees antigos candidatos à remoção. É prévia. |
 | `orch clean --apply` | Remove somente worktrees limpos, integrados e sem lease ativo. |
-| `orch coordination serve` | Inicia o servidor de leases. Consulte a [seção de coordenação](../README.md#executar-uma-tarefa) para os modos local e HTTPS. |
-| `orch workspace run --manifest orch-workspace.yaml` | Executa tarefas declaradas em vários repositórios respeitando dependências, limites de concorrência e Merge Gate. |
+| `orch coordination serve` | Inicia o serviço de leases, Blackboard e estado de workspace. Pode usar ACL de clientes com `ORCH_COORDINATION_CLIENTS_FILE`. Consulte a [seção de coordenação](../README.md#executar-uma-tarefa). |
+| `orch workspace run --manifest orch-workspace.yaml` | Executa tarefas declaradas em vários repositórios respeitando dependências, limites de concorrência e Merge Gate. `--run-id` escolhe ID compartilhável e `--resume` entra/retoma o run. |
+| `orch workspace plan --manifest orch-workspace.yaml --goal <objetivo>` | Gera um DAG revisável com o modelo `triage_router`; não executa as tarefas. |
 | `orch workspace status --manifest orch-workspace.yaml --run-id <id>` | Mostra estado, branches, resumo, erros e artefatos de um run multi-repositório. |
 | `orch workspace merge --manifest orch-workspace.yaml --run-id <id> <tarefas...>` | Integra explicitamente as branches selecionadas em ordem de dependência, repetindo o Merge Gate. |
+| `orch workspace recover --manifest orch-workspace.yaml --run-id <id>` | Reconcilia merges que possam ter sido interrompidos; `--rollback` reverte apenas commits comprovados em HEAD limpo. |
+| `orch workspace ui --manifest orch-workspace.yaml --run-id <id>` | Abre o painel Textual para acompanhar tarefas, consultar diffs e integrar pré-requisitos. |
 | `orch "prompt"` | Abre a TUI e inicia o trabalho. |
 | `orch run --headless "prompt"` | Executa uma tarefa sem TUI e termina com status de sucesso/falha. Pode chamar provedores configurados, consumir cota e modificar worktrees. |
 

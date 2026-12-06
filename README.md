@@ -63,14 +63,29 @@ orch run --headless "Sua tarefa"
 
 O banco fica no estado do usuário; `ORCH_COORDINATION_DB` pode apontar para outro caminho persistente. O serviço local usa HTTP somente em `127.0.0.1`/`localhost`; isso não permite acesso de outras máquinas.
 
-Para coordenar máquinas diferentes, execute o serviço em um host acessível pela rede e use HTTPS com certificado confiável. O serviço compartilha leases e eventos do Blackboard entre clones da mesma namespace. Você pode terminar TLS em um proxy que encaminhe para o serviço em `127.0.0.1`, ou fornecer certificados diretamente ao serviço:
+Para coordenar máquinas diferentes, execute o serviço em um host acessível pela rede e use HTTPS com certificado confiável. O serviço compartilha leases, eventos do Blackboard e runs/artefatos de workspace entre clones autorizados. Você pode terminar TLS em um proxy que encaminhe para o serviço em `127.0.0.1`, ou fornecer certificados diretamente ao serviço:
 
 ```bash
 orch coordination serve --host 0.0.0.0 --port 8766 \
   --certfile /caminho/fullchain.pem --keyfile /caminho/privkey.pem
 ```
 
-Em cada cliente, configure `ORCH_COORDINATION_URL` com a URL HTTPS e `ORCH_COORDINATION_TOKEN` com o mesmo segredo de pelo menos 32 caracteres. Use o mesmo `ORCH_COORDINATION_NAMESPACE` se as URLs `origin` dos clones forem diferentes. O serviço autentica as requisições, aceita leases com TTL entre 30 e 3600 segundos e os leases expiram se um cliente cair. Os eventos remotos do Blackboard são marcados pela namespace para evitar mistura acidental entre repositórios; a namespace não substitui autenticação por cliente. Locks de arquivo e histórico de modelos continuam locais a cada clone. Sem certificados, o servidor recusa binds fora de loopback. Para encerrar o serviço em primeiro plano, use `Ctrl+C`.
+Em cada cliente, configure `ORCH_COORDINATION_URL` com a URL HTTPS e um token próprio de pelo menos 32 caracteres. Sem ACL, `ORCH_COORDINATION_TOKEN` continua aceito como token administrativo legado. Para clientes separados, mantenha esse token apenas no servidor e defina `ORCH_COORDINATION_CLIENTS_FILE` com hashes SHA-256 dos tokens dos clientes:
+
+```json
+{
+  "clients": [
+    {
+      "id": "backend-worker",
+      "token_sha256": "<sha256-do-token-do-cliente>",
+      "namespaces": ["repo:*", "workspace:*"],
+      "permissions": ["leases", "blackboard", "workspace"]
+    }
+  ]
+}
+```
+
+Use `repo:*` ou `workspace:*` para permitir todos os namespaces daquele tipo; `*` permite todos. As permissões disponíveis são `leases`, `blackboard` e `workspace`. Gere um token diferente para cada cliente, calcule seu hash com `printf %s "$TOKEN" | sha256sum` e proteja o arquivo ACL (`chmod 600`). O namespace separa dados e a ACL autoriza acesso; não distribua o token administrativo do servidor. As operações remotas incluem leases de worktree/capacidade/arquivo, eventos do Blackboard, estado de workspace com revisão CAS e artefatos de até 128 KiB. O histórico de modelos permanece local a cada clone. Os leases expiram se um cliente cair. Sem certificados, o servidor recusa binds fora de loopback. Para encerrar o serviço em primeiro plano, use `Ctrl+C`.
 
 Para inspecionar worktrees antigos, rode `orch clean` (somente prévia). `orch clean --apply` remove apenas branches `ai/*` já integradas e worktrees limpos sem lease ativo; mudanças pendentes ou arquivos de configuração runtime alterados são mantidos.
 
@@ -84,16 +99,20 @@ Para coordenar backend, frontend e outros repositórios, crie um manifesto `orch
 
 ```bash
 orch workspace run --manifest orch-workspace.yaml
-orch workspace run --manifest orch-workspace.yaml --resume <id>
+orch workspace run --manifest orch-workspace.yaml --run-id 8f4a31c209d1
+orch workspace run --manifest orch-workspace.yaml --resume 8f4a31c209d1 --worker-slots 1
 orch workspace plan --manifest orch-workspace.yaml --goal "Implementar autenticação ponta a ponta"
 orch workspace status --manifest orch-workspace.yaml --run-id <id>
 orch workspace merge --manifest orch-workspace.yaml --run-id <id> backend-contract frontend-integration
 orch workspace ui --manifest orch-workspace.yaml --run-id <id>
+orch workspace recover --manifest orch-workspace.yaml --run-id <id>
 ```
 
-O executor cria um worktree e uma branch próprios por tarefa, executa tarefas independentes em paralelo dentro do run respeitando `max_parallel` e o limite compartilhado por processo/host, e salva resultados em `.orch/workspace-runs/<id>/`. `--resume` repete tarefas com falha ou interrompidas no mesmo host e manifesto. O comando `plan` usa o `triage_router` configurado para produzir um manifesto separado, que deve ser revisado antes da execução. A UI Textual permite acompanhar tarefas, inspecionar diffs e integrar uma tarefa com seus pré-requisitos (`Ctrl+M`); instale `orch-ai[tui]` para usá-la.
+O executor cria um worktree e uma branch próprios por tarefa, executa tarefas independentes em paralelo dentro do run respeitando `max_parallel` e o limite compartilhado por processo/host, e salva resultados em `.orch/workspace-runs/<id>/`. Sem coordenação remota, `--resume` repete tarefas com falha ou interrompidas no mesmo host e manifesto; no modo remoto, vários workers podem reivindicar tarefas do mesmo run compartilhado. O comando `plan` usa o `triage_router` configurado para produzir um manifesto separado, que deve ser revisado antes da execução. A UI Textual permite acompanhar tarefas, inspecionar diffs e integrar uma tarefa com seus pré-requisitos (`Ctrl+M`); instale `orch-ai[tui]` para usá-la.
 
-Em tarefas dependentes no mesmo repositório, o novo worktree parte da branch da tarefa predecessora; declare no máximo uma dependência direta do mesmo repositório. Entre repositórios, o compartilhamento de arquivos ocorre somente pelos `artifacts` declarados. Mantenha o manifesto sem alterações entre `run`, `status` e `merge`; o hash e os caminhos dos repositórios são conferidos antes de reutilizar o estado. Antes de integrar, o comando `workspace merge` valida todos os Merge Gates e worktrees. Se uma integração posterior falhar, ele tenta reverter os merges locais desta execução apenas quando o HEAD ainda é o commit esperado e o repositório permanece limpo. Essa recuperação é registrada no estado, mas não é uma transação Git atômica: revise qualquer `ROLLBACK SKIPPED` ou `ROLLBACK FAILED` antes de continuar. O estado da DAG e os worktrees continuam locais ao host; a coordenação remota compartilha leases/capacidade e eventos do Blackboard, mas ainda não permite que máquinas diferentes assumam tarefas pendentes do mesmo workspace run.
+Em tarefas dependentes no mesmo repositório, o novo worktree parte da branch da tarefa predecessora; declare no máximo uma dependência direta do mesmo repositório. Entre repositórios, o compartilhamento de arquivos ocorre somente pelos `artifacts` declarados. Para workers em máquinas diferentes, use caminhos relativos idênticos no manifesto, clones com os mesmos remotes `origin`, serviço de coordenação remoto e um token com permissão `workspace`, `leases` e `blackboard` nos namespaces necessários. Inicie o controlador com um `--run-id` escolhido e execute `--resume <id>` nos demais workers. As branches passam pelo Merge Gate e são publicadas em `origin` para que workers e o host de integração as encontrem; cada cliente precisa de credenciais Git para leitura e push dessas branches. `max_parallel` limita tarefas no run e `--worker-slots` limita quantas cada worker reserva por vez (padrão 1 no modo distribuído). O estado compartilhado usa revisão CAS, reserva de tarefas por lease e transporte dos artefatos declarados.
+
+Mantenha o manifesto sem alterações entre `run`, `status`, `merge` e `recover`; o hash e os remotes dos repositórios são conferidos ao retomar. Antes de integrar, `workspace merge` valida todos os Merge Gates e worktrees. Se um processo cair durante o merge, `workspace recover` compara o diário com o HEAD e pode reconciliar um merge identificável; `--rollback` desfaz somente um merge comprovado quando o HEAD ainda é exatamente o commit esperado e o repositório está limpo. Integrações entre repositórios não são uma transação Git atômica; revise qualquer `RECOVERY REQUIRED`, `ROLLBACK SKIPPED` ou `ROLLBACK FAILED` antes de continuar.
 
 ## Provedores e permissões
 
@@ -150,4 +169,4 @@ orch history --by-model
 orch history --export md
 ```
 
-O histórico guarda registros por turno e eventos do Blackboard. As opções `history.enabled`, `history.track_diffs` e `history.retention_days` são aceitas em `agents.yaml`, mas ainda não desativam a gravação, controlam coleta de diffs nem fazem expurgo automático.
+O histórico de modelos guarda registros por turno; os eventos operacionais do Blackboard ficam em armazenamento separado. `history.enabled: false` deixa de gravar novos registros de modelo; `history.track_diffs: false` omite arquivos tocados e estatísticas de diff, preservando uso/custo; `history.retention_days` (1–36500, padrão 90) remove registros de modelo vencidos na inicialização do orquestrador. A retenção não apaga eventos do Blackboard.

@@ -11,7 +11,6 @@ from orch.ast_compressor import RepoMapExtractor
 from orch.config import OrchConfig, RoleTarget
 from orch.coordination import (
     CoordinatedBlackboard,
-    RemoteLeaseCoordinator,
     acquire_capacity_slot,
     lease_coordinator,
     repository_namespace,
@@ -57,13 +56,10 @@ class OrchestratorEngine:
         self.config = config
         self.session_id = f"sess-{uuid.uuid4().hex[:8]}"
         self.store = BlackboardStore(self.repo_root / config.deployment.db_path)
+        self.store.prune_history(config.history.retention_days)
         self.coordinator = lease_coordinator(self.repo_root)
         self.coordination_namespace = repository_namespace(self.repo_root)
-        self.blackboard = (
-            CoordinatedBlackboard(self.store, self.coordinator, self.coordination_namespace)
-            if isinstance(self.coordinator, RemoteLeaseCoordinator)
-            else self.store
-        )
+        self.blackboard = CoordinatedBlackboard(self.store, self.coordinator, self.coordination_namespace)
         self.wt_manager = WorktreeManager(
             self.repo_root,
             pool_size=config.deployment.worktree_pool_size,
@@ -364,7 +360,7 @@ class OrchestratorEngine:
                     event_type="turn_failed",
                     payload={"error": message},
                 )
-                self.store.record_history(
+                self._record_history(
                     HistoryRecord(
                         session_id=self.session_id,
                         task_id=node.task_id,
@@ -518,15 +514,16 @@ class OrchestratorEngine:
         summary_snippet = result.output_text[:280].replace("\n", " ")
         summary_snippet, _ = self.store.redactor.redact(summary_snippet)
         node.last_summary = summary_snippet
+        recorded_diff_stat = diff_stat if self.config.history.track_diffs else ""
         self.blackboard.publish_event(
             agent_id=node.agent_id,
             provider=result.provider,
             model=result.routed_model,
             event_type="turn_completed" if result.success else "turn_failed",
-            payload={"summary": summary_snippet, "diff_stat": diff_stat, "merge_gate": gate_message},
+            payload={"summary": summary_snippet, "diff_stat": recorded_diff_stat, "merge_gate": gate_message},
         )
 
-        self.store.record_history(
+        self._record_history(
             HistoryRecord(
                 session_id=self.session_id,
                 task_id=node.task_id,
@@ -548,3 +545,11 @@ class OrchestratorEngine:
                 status="completed" if result.success else "failed",
             )
         )
+
+    def _record_history(self, record: HistoryRecord) -> None:
+        if not self.config.history.enabled:
+            return
+        if not self.config.history.track_diffs:
+            record.files_touched = []
+            record.diff_stat = ""
+        self.store.record_history(record)

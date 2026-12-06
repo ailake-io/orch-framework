@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
+import os
 import re
 import subprocess
 import tempfile
+import threading
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -16,8 +20,10 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from orch.config import OrchConfig, load_config
 from orch.ast_compressor import RepoMapExtractor
+from orch.coordination import RemoteLeaseCoordinator, lease_coordinator, repository_namespace
 from orch.router import OrchestratorEngine
 from orch.security import PathJail, SecretRedactor, sanitized_process_environment
+from orch.storage import SharedStateConflict
 from orch.worktree_manager import WorktreeManager
 
 MAX_ARTIFACT_BYTES = 128 * 1024
@@ -184,6 +190,7 @@ class WorkspaceRunner:
         *,
         run_id: str | None = None,
         resume: bool = False,
+        worker_slots: int = 1,
     ) -> None:
         self.manifest_path = manifest_path.resolve()
         self.manifest = manifest or WorkspaceManifest.load(self.manifest_path)
@@ -193,11 +200,21 @@ class WorkspaceRunner:
             raise ValueError("run id must be the 12-character id printed by 'orch workspace run'")
         self.run_id = run_id or uuid.uuid4().hex[:12]
         self.resume = resume
+        if worker_slots < 1 or worker_slots > self.manifest.max_parallel:
+            raise ValueError(f"worker_slots must be between 1 and max_parallel ({self.manifest.max_parallel})")
+        self.worker_slots = worker_slots
         self.run_dir = _state_directory(self.manifest_path, self.run_id)
         self.state_path = self.run_dir / "run.json"
         self._configs: dict[str, OrchConfig] = {}
         self._repo_semaphores: dict[str, asyncio.Semaphore] = {}
         self._global_semaphore = asyncio.Semaphore(self.manifest.max_parallel)
+        first_repository = next(iter(self.manifest.repositories))
+        self.coordinator = lease_coordinator(self.manifest.repository_path(self.manifest_path, first_repository))
+        self.workspace_namespace = _workspace_namespace(self.manifest_path, self.manifest)
+        self.distributed = isinstance(self.coordinator, RemoteLeaseCoordinator)
+        self._remote_revision: int | None = None
+        self._last_persisted_state: dict[str, Any] | None = None
+        self.worker_id = uuid.uuid4().hex
         self._state: dict[str, Any] = {
             "version": 1,
             "run_id": self.run_id,
@@ -205,6 +222,10 @@ class WorkspaceRunner:
             "manifest_sha256": hashlib.sha256(self.manifest_path.read_bytes()).hexdigest(),
             "repository_paths": {
                 repository_id: str(self.manifest.repository_path(self.manifest_path, repository_id))
+                for repository_id in self.manifest.repositories
+            },
+            "repository_namespaces": {
+                repository_id: repository_namespace(self.manifest.repository_path(self.manifest_path, repository_id))
                 for repository_id in self.manifest.repositories
             },
             "status": "running",
@@ -255,6 +276,8 @@ class WorkspaceRunner:
 
     async def run(self) -> dict[str, Any]:
         self.validate_environment()
+        if self.distributed:
+            return await self._run_distributed()
         if self.resume:
             _manifest, _run_dir, self._state = load_run_state(self.manifest_path, self.run_id)
             if self._state.get("status") in {"merged", "ready_for_review"} and all(
@@ -345,6 +368,197 @@ class WorkspaceRunner:
         self._save_state()
         return self._state
 
+    async def _run_distributed(self) -> dict[str, Any]:
+        assert isinstance(self.coordinator, RemoteLeaseCoordinator)
+        remote = await self.coordinator.get_workspace_state(self.workspace_namespace, self.run_id)
+        if self.resume:
+            if remote is None:
+                raise ValueError(f"remote workspace run '{self.run_id}' was not found")
+            self._remote_revision, self._state = remote
+            self._validate_shared_state()
+            self._state["repository_paths"] = {
+                key: str(self.manifest.repository_path(self.manifest_path, key))
+                for key in self.manifest.repositories
+            }
+            self._state["repository_namespaces"] = {
+                key: repository_namespace(self.manifest.repository_path(self.manifest_path, key))
+                for key in self.manifest.repositories
+            }
+            if self._state.get("status") in {"merged", "ready_for_review"} and all(
+                task["status"] in {"merged", "merge_ready"} for task in self._state["tasks"].values()
+            ):
+                raise ValueError("this workspace run has no failed or interrupted tasks to resume")
+        else:
+            if remote is not None:
+                raise ValueError(f"remote workspace run already exists: {self.run_id}")
+            if self.run_dir.exists():
+                raise ValueError(f"local workspace run directory already exists: {self.run_dir}")
+            for task in self.manifest.tasks:
+                self._state["tasks"][task.id] = {
+                    "repository": task.repository, "role": task.role, "status": "pending",
+                    "branch": None, "worktree": None, "gate_passed": False, "summary": "",
+                    "error": "", "artifacts": [], "merge_error": "", "attempts": 0,
+                }
+            self.run_dir.mkdir(parents=True, exist_ok=True)
+            self._remote_revision = await self.coordinator.put_workspace_state(
+                self.workspace_namespace, self.run_id, self._state, None
+            )
+        self._last_persisted_state = copy.deepcopy(self._state)
+        self._write_local_state()
+
+        attempted: set[str] = set()
+        while True:
+            await self._refresh_shared_state()
+            current = self._state["tasks"]
+            claimed: list[tuple[WorkspaceTask, str, str]] = []
+            for task in self.manifest.topological_tasks():
+                task_state = current[task.id]
+                if task.id in attempted:
+                    continue
+                eligible = {"pending", "running"}
+                if self.resume:
+                    eligible |= {"error", "blocked"}
+                if task_state["status"] not in eligible:
+                    continue
+                dependency_states = [current[dep]["status"] for dep in task.depends_on]
+                if not all(status in {"merge_ready", "merged"} for status in dependency_states):
+                    continue
+                capacity_keys = [
+                    f"{self.workspace_namespace}:capacity-slot:{self.run_id}:{index}"
+                    for index in range(self.manifest.max_parallel)
+                ]
+                owner = f"{self.worker_id}:{task.id}"
+                capacity_key: str | None = None
+                for candidate in capacity_keys:
+                    acquired_capacity, _ = await self.coordinator.acquire(
+                        candidate, owner, "workspace_capacity", 120
+                    )
+                    if acquired_capacity:
+                        capacity_key = candidate
+                        break
+                if capacity_key is None:
+                    continue
+                claim_key = f"{self.workspace_namespace}:task:{self.run_id}:{task.id}"
+                acquired, _ = await self.coordinator.acquire(claim_key, owner, "workspace_task", 120)
+                if not acquired:
+                    await self.coordinator.release(capacity_key, owner)
+                    continue
+                attempted.add(task.id)
+                task_state["status"] = "running"
+                task_state["error"] = ""
+                task_state["attempts"] = int(task_state.get("attempts", 0)) + 1
+                agent_id = f"w-{self.run_id[:8]}-{task.id}"
+                task_state["branch"] = f"ai/{agent_id}"
+                repo_root = self.manifest.repository_path(self.manifest_path, task.repository)
+                task_state["worktree"] = str(repo_root / ".orch" / "worktrees" / agent_id)
+                self._save_state()
+                claimed.append((task, claim_key, capacity_key, owner))
+                if len(claimed) >= self.worker_slots:
+                    break
+            if claimed:
+                outcomes = await asyncio.gather(
+                    *(self._run_claimed_distributed_task(task, key, slot, owner)
+                      for task, key, slot, owner in claimed),
+                    return_exceptions=True,
+                )
+                for (task, key, slot, owner), outcome in zip(claimed, outcomes):
+                    await self.coordinator.release(key, owner)
+                    await self.coordinator.release(slot, owner)
+                    task_state = self._state["tasks"][task.id]
+                    if isinstance(outcome, BaseException):
+                        task_state.update({"status": "error", "gate_passed": False,
+                                           "error": f"{type(outcome).__name__}: {outcome}"})
+                    else:
+                        task_state.update(outcome)
+                    self._save_state()
+            await self._refresh_shared_state()
+            statuses = {task["status"] for task in self._state["tasks"].values()}
+            if statuses <= {"merge_ready", "merged", "error", "blocked"}:
+                if statuses <= {"merge_ready", "merged"}:
+                    self._state["status"] = "merged" if statuses == {"merged"} else "ready_for_review"
+                else:
+                    self._state["status"] = "completed_with_failures"
+                self._state["finished_at"] = _now()
+                self._save_state()
+                return self._state
+            if not claimed:
+                failed_dependencies = [
+                    task for task in self.manifest.tasks
+                    if self._state["tasks"][task.id]["status"] in {"pending", "error", "blocked"}
+                    and any(self._state["tasks"][dependency]["status"] in {"error", "blocked"}
+                            for dependency in task.depends_on)
+                ]
+                if failed_dependencies and not any(
+                    item["status"] == "running" for item in self._state["tasks"].values()
+                ):
+                    for task in failed_dependencies:
+                        self._state["tasks"][task.id]["status"] = "blocked"
+                        self._state["tasks"][task.id]["error"] = "A prerequisite task did not pass its Merge Gate."
+                    self._save_state()
+                    continue
+                await asyncio.sleep(1.0)
+
+    async def _run_claimed_distributed_task(
+        self, task: WorkspaceTask, claim_key: str, capacity_key: str, owner: str
+    ) -> dict[str, Any]:
+        assert isinstance(self.coordinator, RemoteLeaseCoordinator)
+        task_runner = asyncio.create_task(self._execute_task(task))
+
+        async def renew_claim() -> None:
+            while True:
+                await asyncio.sleep(30)
+                if not await self.coordinator.renew(claim_key, owner, 120):
+                    raise RuntimeError("Lost remote workspace task claim")
+                if not await self.coordinator.renew(capacity_key, owner, 120):
+                    raise RuntimeError("Lost remote workspace capacity slot")
+
+        renewer = asyncio.create_task(renew_claim())
+        done, _ = await asyncio.wait({task_runner, renewer}, return_when=asyncio.FIRST_COMPLETED)
+        if renewer in done:
+            task_runner.cancel()
+            await asyncio.gather(task_runner, return_exceptions=True)
+            renewer.result()
+            raise RuntimeError("Lost remote workspace task claim; task was stopped")
+        renewer.cancel()
+        await asyncio.gather(renewer, return_exceptions=True)
+        try:
+            return await task_runner
+        except Exception as exc:
+            return {"status": "error", "gate_passed": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    async def _refresh_shared_state(self) -> None:
+        assert isinstance(self.coordinator, RemoteLeaseCoordinator)
+        remote = await self.coordinator.get_workspace_state(self.workspace_namespace, self.run_id)
+        if remote is None:
+            raise RuntimeError(f"remote workspace run '{self.run_id}' disappeared")
+        self._remote_revision, shared = remote
+        self._state = shared
+        self._state["repository_paths"] = {
+            key: str(self.manifest.repository_path(self.manifest_path, key))
+            for key in self.manifest.repositories
+        }
+        self._state["repository_namespaces"] = {
+            key: repository_namespace(self.manifest.repository_path(self.manifest_path, key))
+            for key in self.manifest.repositories
+        }
+        self._validate_shared_state()
+        self._last_persisted_state = copy.deepcopy(self._state)
+        self._write_local_state()
+
+    def _validate_shared_state(self) -> None:
+        current_hash = hashlib.sha256(self.manifest_path.read_bytes()).hexdigest()
+        local_namespaces = {
+            key: repository_namespace(self.manifest.repository_path(self.manifest_path, key))
+            for key in self.manifest.repositories
+        }
+        if (
+            self._state.get("run_id") != self.run_id
+            or self._state.get("manifest_sha256") != current_hash
+            or self._state.get("repository_namespaces") != local_namespaces
+            or set(self._state.get("tasks", {})) != {task.id for task in self.manifest.tasks}
+        ):
+            raise ValueError("remote workspace run does not match this manifest or its repository origins")
+
     async def _execute_task(self, task: WorkspaceTask) -> dict[str, Any]:
         repo_root = self.manifest.repository_path(self.manifest_path, task.repository)
         task_state = self._state["tasks"][task.id]
@@ -352,7 +566,7 @@ class WorkspaceRunner:
         task_state["branch"] = f"ai/{agent_id}"
         task_state["worktree"] = str(repo_root / ".orch" / "worktrees" / agent_id)
         self._save_state()
-        context = self._dependency_context(task)
+        context = await self._dependency_context(task)
         objective = task.prompt
         same_repo_dependencies = [
             dependency
@@ -362,6 +576,10 @@ class WorkspaceRunner:
         base_branch = (
             self._state["tasks"][same_repo_dependencies[0]]["branch"] if same_repo_dependencies else None
         )
+        if self.distributed:
+            await asyncio.to_thread(
+                self._ensure_distributed_branches, repo_root, base_branch, f"ai/{agent_id}"
+            )
         async with self._global_semaphore, self._repo_semaphores[task.repository]:
             config = self._configs[task.repository]
             config.deployment.mcp_port = 0
@@ -386,7 +604,23 @@ class WorkspaceRunner:
                 "summary": node.last_summary,
                 "error": node.last_error or node.status,
             }
+        if self.distributed:
+            push = await asyncio.to_thread(
+                self._git_command, repo_root, "push", "origin", f"{task_state['branch']}:{task_state['branch']}"
+            )
+            if push.returncode != 0:
+                return {
+                    "status": "error", "gate_passed": False, "summary": node.last_summary,
+                    "error": f"Merge Gate passed but publishing workspace branch failed: {push.stderr.strip() or push.stdout.strip()}",
+                }
         artifacts = self._collect_artifacts(task, Path(task_state["worktree"]))
+        if self.distributed:
+            assert isinstance(self.coordinator, RemoteLeaseCoordinator)
+            for relative in artifacts:
+                await self.coordinator.put_workspace_artifact(
+                    self.workspace_namespace, self.run_id, task.id, relative,
+                    (self.run_dir / relative).read_bytes(),
+                )
         return {
             "status": "merge_ready",
             "gate_passed": True,
@@ -395,7 +629,7 @@ class WorkspaceRunner:
             "artifacts": artifacts,
         }
 
-    def _dependency_context(self, task: WorkspaceTask) -> str:
+    async def _dependency_context(self, task: WorkspaceTask) -> str:
         parts: list[str] = []
         total_bytes = 0
         for dependency_id in task.depends_on:
@@ -406,10 +640,21 @@ class WorkspaceRunner:
                     artifact_path.relative_to(self.run_dir.resolve())
                 except ValueError:
                     continue
-                if not artifact_path.is_file() or artifact_path.stat().st_size > MAX_ARTIFACT_BYTES:
+                if artifact_path.is_file() and artifact_path.stat().st_size <= MAX_ARTIFACT_BYTES:
+                    content_bytes = artifact_path.read_bytes()
+                elif self.distributed:
+                    assert isinstance(self.coordinator, RemoteLeaseCoordinator)
+                    content_bytes = await self.coordinator.get_workspace_artifact(
+                        self.workspace_namespace, self.run_id, dependency_id, relative
+                    )
+                    if content_bytes is None or len(content_bytes) > MAX_ARTIFACT_BYTES:
+                        continue
+                    artifact_path.parent.mkdir(parents=True, exist_ok=True)
+                    artifact_path.write_bytes(content_bytes)
+                else:
                     continue
-                content = artifact_path.read_text(encoding="utf-8", errors="replace")
-                encoded_size = len(content.encode("utf-8"))
+                content = content_bytes.decode("utf-8", errors="replace")
+                encoded_size = len(content_bytes)
                 if total_bytes + encoded_size > MAX_SHARED_CONTEXT_BYTES:
                     parts.append("[remaining dependency artifacts omitted: shared context size limit reached]")
                     return "\n\n".join(parts)
@@ -445,9 +690,67 @@ class WorkspaceRunner:
     def _save_state(self) -> None:
         if not self.run_dir.exists():
             return
+        if self.distributed and isinstance(self.coordinator, RemoteLeaseCoordinator):
+            base = self._last_persisted_state or {}
+            local_state = copy.deepcopy(self._state)
+            changed_tasks = {
+                task_id: value for task_id, value in local_state.get("tasks", {}).items()
+                if value != base.get("tasks", {}).get(task_id)
+            }
+            changed_top = {
+                key: value for key, value in local_state.items()
+                if key != "tasks" and value != base.get(key)
+            }
+            for _attempt in range(12):
+                current = self.coordinator.get_workspace_state_sync(self.workspace_namespace, self.run_id)
+                revision, merged = current if current is not None else (None, local_state)
+                merged = copy.deepcopy(merged)
+                merged.setdefault("tasks", {}).update(changed_tasks)
+                merged.update(changed_top)
+                try:
+                    self._remote_revision = self.coordinator.put_workspace_state_sync(
+                        self.workspace_namespace, self.run_id, merged, revision
+                    )
+                    self._state = merged
+                    self._state["repository_paths"] = local_state.get("repository_paths", {})
+                    self._last_persisted_state = copy.deepcopy(self._state)
+                    self._write_local_state()
+                    return
+                except SharedStateConflict:
+                    continue
+            raise RuntimeError("could not persist workspace state after repeated concurrent updates")
+        self._write_local_state()
+
+    def _write_local_state(self) -> None:
+        if not self.run_dir.exists():
+            self.run_dir.mkdir(parents=True, exist_ok=True)
         temporary = self.state_path.with_suffix(".json.tmp")
         temporary.write_text(json.dumps(self._state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         temporary.replace(self.state_path)
+
+    def _git_command(self, repo_root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", *args], cwd=repo_root, env=sanitized_process_environment(),
+            text=True, capture_output=True, check=False,
+        )
+
+    def _ensure_distributed_branches(self, repo_root: Path, base_branch: str | None, task_branch: str) -> None:
+        def exists(branch: str) -> bool:
+            return self._git_command(repo_root, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}").returncode == 0
+
+        if base_branch and not exists(base_branch):
+            fetched = self._git_command(repo_root, "fetch", "origin", base_branch)
+            if fetched.returncode != 0:
+                raise RuntimeError(f"could not fetch prerequisite branch '{base_branch}': {fetched.stderr.strip()}")
+            created = self._git_command(repo_root, "branch", base_branch, "FETCH_HEAD")
+            if created.returncode != 0:
+                raise RuntimeError(f"could not create local prerequisite branch '{base_branch}': {created.stderr.strip()}")
+        if self.resume and not exists(task_branch):
+            fetched = self._git_command(repo_root, "fetch", "origin", task_branch)
+            if fetched.returncode == 0:
+                created = self._git_command(repo_root, "branch", task_branch, "FETCH_HEAD")
+                if created.returncode != 0:
+                    raise RuntimeError(f"could not restore task branch '{task_branch}': {created.stderr.strip()}")
 
 
 def load_run_state(manifest_path: Path, run_id: str) -> tuple[WorkspaceManifest, Path, dict[str, Any]]:
@@ -457,19 +760,40 @@ def load_run_state(manifest_path: Path, run_id: str) -> tuple[WorkspaceManifest,
     manifest = WorkspaceManifest.load(manifest_path)
     run_dir = _state_directory(manifest_path, run_id)
     state_path = run_dir / "run.json"
-    try:
-        state = json.loads(state_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ValueError(f"cannot load workspace run '{run_id}': {exc}") from exc
+    remote_state = None
+    remote_enabled = bool(os.getenv("ORCH_COORDINATION_URL", "").strip())
+    if remote_enabled:
+        first_repository = next(iter(manifest.repositories))
+        coordinator = lease_coordinator(manifest.repository_path(manifest_path, first_repository))
+        if isinstance(coordinator, RemoteLeaseCoordinator):
+            remote_state = coordinator.get_workspace_state_sync(_workspace_namespace(manifest_path, manifest), run_id)
+    if remote_enabled and remote_state is None:
+        raise ValueError(f"remote workspace run '{run_id}' was not found")
+    if remote_state is not None:
+        _revision, state = remote_state
+        state["repository_paths"] = {
+            repository_id: str(manifest.repository_path(manifest_path, repository_id))
+            for repository_id in manifest.repositories
+        }
+    else:
+        try:
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"cannot load workspace run '{run_id}': {exc}") from exc
     current_hash = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
     current_repositories = {
         repository_id: str(manifest.repository_path(manifest_path, repository_id))
         for repository_id in manifest.repositories
     }
+    current_namespaces = {
+        repository_id: repository_namespace(manifest.repository_path(manifest_path, repository_id))
+        for repository_id in manifest.repositories
+    }
     if (
         state.get("run_id") != run_id
         or state.get("manifest_sha256") != current_hash
-        or state.get("repository_paths") != current_repositories
+        or (remote_state is None and state.get("repository_paths") != current_repositories)
+        or (remote_state is not None and state.get("repository_namespaces") != current_namespaces)
         or set(state.get("tasks", {})) != {task.id for task in manifest.tasks}
     ):
         raise ValueError("workspace run does not match the current manifest")
@@ -477,7 +801,14 @@ def load_run_state(manifest_path: Path, run_id: str) -> tuple[WorkspaceManifest,
 
 
 def merge_workspace_tasks(manifest_path: Path, run_id: str, task_ids: list[str]) -> list[str]:
+    with _workspace_operation_lease(manifest_path, run_id, "merge"):
+        return _merge_workspace_tasks_locked(manifest_path, run_id, task_ids)
+
+
+def _merge_workspace_tasks_locked(manifest_path: Path, run_id: str, task_ids: list[str]) -> list[str]:
     manifest, _run_dir, state = load_run_state(manifest_path, run_id)
+    if any(item.get("status") == "running" for item in state["tasks"].values()):
+        raise ValueError("cannot merge while workspace tasks are still running")
     selected = set(task_ids)
     if not selected:
         raise ValueError("select at least one task to merge")
@@ -534,6 +865,7 @@ def merge_workspace_tasks(manifest_path: Path, run_id: str, task_ids: list[str])
         expected_agent_id = f"w-{run_id[:8]}-{task.id}"
         if branch != f"ai/{expected_agent_id}":
             raise ValueError(f"stored branch for task '{task.id}' does not match the expected workspace branch")
+        _ensure_workspace_branch_worktree(managers[repo_id], manifest.repository_path(manifest_path.resolve(), repo_id), run_id, task.id, branch)
         passed, detail = asyncio.run(manager.run_quality_checks(branch))
         if passed:
             task_state["preflight_gate"] = "passed"
@@ -553,6 +885,20 @@ def merge_workspace_tasks(manifest_path: Path, run_id: str, task_ids: list[str])
         task_state = state["tasks"][task.id]
         branch = task_state["branch"]
         manager = managers[task.repository]
+        original_head = integration_heads[task.repository]
+        journal = state.setdefault("merge_journal", [])
+        journal_entry = {
+            "task_id": task.id,
+            "repository": task.repository,
+            "branch": branch,
+            "original_head": original_head,
+            "status": "started",
+            "started_at": _now(),
+            "merge_head": None,
+        }
+        journal.append(journal_entry)
+        task_state["status"] = "merging"
+        _save_external_state(manifest_path, run_id, state)
         try:
             passed, detail = asyncio.run(manager.merge_branch(branch))
         except Exception as exc:
@@ -565,6 +911,9 @@ def merge_workspace_tasks(manifest_path: Path, run_id: str, task_ids: list[str])
             else:
                 merged.append((task, branch, integration_heads[task.repository], merged_head.strip()))
                 integration_heads[task.repository] = merged_head.strip()
+                journal_entry["status"] = "merged"
+                journal_entry["merge_head"] = merged_head.strip()
+                journal_entry["finished_at"] = _now()
         if passed:
             task_state["status"] = "merged"
             task_state["merge_error"] = ""
@@ -574,6 +923,9 @@ def merge_workspace_tasks(manifest_path: Path, run_id: str, task_ids: list[str])
 
         task_state["status"] = "merge_failed"
         task_state["merge_error"] = detail
+        journal_entry["status"] = "failed"
+        journal_entry["error"] = detail
+        journal_entry["finished_at"] = _now()
         messages.append(f"MERGE FAILED {task.id} ({task.repository}) {branch}: {detail}")
         # Roll back only commits created in this invocation and only when the integration tree
         # is still clean and exactly at the commit we observed after merging.
@@ -600,6 +952,11 @@ def merge_workspace_tasks(manifest_path: Path, run_id: str, task_ids: list[str])
             if rollback_code == 0:
                 state["tasks"][merged_task.id]["status"] = "merge_ready"
                 state["tasks"][merged_task.id]["merge_error"] = "Local merge rolled back after a later integration failed."
+                for prior_entry in reversed(journal):
+                    if prior_entry.get("task_id") == merged_task.id and prior_entry.get("status") == "merged":
+                        prior_entry["status"] = "rolled_back"
+                        prior_entry["rolled_back_at"] = _now()
+                        break
                 messages.append(f"ROLLED BACK {merged_task.id} ({merged_branch}) to {original_head}")
             else:
                 note = f"rollback failed: {rollback_err or rollback_out}"
@@ -618,6 +975,200 @@ def _save_external_state(manifest_path: Path, run_id: str, state: dict[str, Any]
     temporary = state_path.with_suffix(".json.tmp")
     temporary.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     temporary.replace(state_path)
+    if os.getenv("ORCH_COORDINATION_URL", "").strip():
+        manifest = WorkspaceManifest.load(manifest_path)
+        first_repository = next(iter(manifest.repositories))
+        coordinator = lease_coordinator(manifest.repository_path(manifest_path, first_repository))
+        if isinstance(coordinator, RemoteLeaseCoordinator):
+            namespace = _workspace_namespace(manifest_path, manifest)
+            for _attempt in range(12):
+                current = coordinator.get_workspace_state_sync(namespace, run_id)
+                revision = current[0] if current is not None else None
+                try:
+                    coordinator.put_workspace_state_sync(namespace, run_id, state, revision)
+                    break
+                except SharedStateConflict:
+                    continue
+            else:
+                raise RuntimeError("could not persist recovered workspace state after repeated updates")
+
+
+def _workspace_namespace(manifest_path: Path, manifest: WorkspaceManifest) -> str:
+    repositories = {
+        repository_id: repository_namespace(manifest.repository_path(manifest_path.resolve(), repository_id))
+        for repository_id in manifest.repositories
+    }
+    manifest_hash = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+    identity = json.dumps({"repositories": repositories, "manifest": manifest_hash}, sort_keys=True)
+    return f"workspace:{hashlib.sha256(identity.encode()).hexdigest()[:24]}"
+
+
+@contextmanager
+def _workspace_operation_lease(manifest_path: Path, run_id: str, operation: str):
+    manifest_path = manifest_path.resolve()
+    manifest = WorkspaceManifest.load(manifest_path)
+    first_repository = next(iter(manifest.repositories))
+    coordinator = lease_coordinator(manifest.repository_path(manifest_path, first_repository))
+    namespace = _workspace_namespace(manifest_path, manifest)
+    owner = f"{operation}:{uuid.uuid4().hex}"
+    lock_keys = [(f"{namespace}:operation:{run_id}", f"workspace_{operation}")]
+    if operation in {"merge", "recovery"}:
+        repository_namespaces = sorted({
+            repository_namespace(manifest.repository_path(manifest_path, repository_id))
+            for repository_id in manifest.repositories
+        })
+        lock_keys.extend((f"{repository_namespace}:integration", f"workspace_{operation}")
+                         for repository_namespace in repository_namespaces)
+    acquired_keys: list[str] = []
+    for key, intent in lock_keys:
+        acquired, message = asyncio.run(coordinator.acquire(key, owner, intent, 120))
+        if not acquired:
+            for acquired_key in reversed(acquired_keys):
+                asyncio.run(coordinator.release(acquired_key, owner))
+            raise ValueError(f"another workspace merge/recovery operation is active ({message})")
+        acquired_keys.append(key)
+    stop = threading.Event()
+    lost = threading.Event()
+
+    def renew() -> None:
+        while not stop.wait(25):
+            try:
+                for acquired_key in acquired_keys:
+                    if not asyncio.run(coordinator.renew(acquired_key, owner, 120)):
+                        lost.set()
+                        return
+            except Exception:
+                lost.set()
+                return
+
+    thread = threading.Thread(target=renew, name="orch-workspace-operation-lease", daemon=True)
+    thread.start()
+    try:
+        yield
+        if lost.is_set():
+            raise RuntimeError("workspace merge/recovery lease was lost while the operation was running")
+    finally:
+        stop.set()
+        thread.join(timeout=2)
+        try:
+            for acquired_key in reversed(acquired_keys):
+                asyncio.run(coordinator.release(acquired_key, owner))
+        except Exception:
+            if not lost.is_set():
+                raise
+
+
+def _ensure_workspace_branch_worktree(
+    manager: WorktreeManager, repo_root: Path, run_id: str, task_id: str, branch: str
+) -> None:
+    agent_id = f"w-{run_id[:8]}-{task_id}"
+    worktree = manager.base_dir / agent_id
+    code, _out, _err = asyncio.run(manager._git("show-ref", "--verify", "--quiet", f"refs/heads/{branch}"))
+    if code != 0:
+        fetch_code, fetch_out, fetch_err = asyncio.run(manager._git("fetch", "origin", branch))
+        if fetch_code != 0:
+            raise ValueError(f"workspace branch '{branch}' is missing locally and could not be fetched: {fetch_err or fetch_out}")
+        create_code, create_out, create_err = asyncio.run(manager._git("branch", branch, "FETCH_HEAD"))
+        if create_code != 0:
+            raise ValueError(f"could not create local workspace branch '{branch}': {create_err or create_out}")
+    if worktree.is_dir():
+        return
+    add_code, add_out, add_err = asyncio.run(manager._git("worktree", "add", str(worktree), branch))
+    if add_code != 0:
+        raise ValueError(f"could not create a review worktree for '{branch}': {add_err or add_out}")
+
+
+def recover_workspace_merge(manifest_path: Path, run_id: str, *, rollback: bool = False) -> list[str]:
+    with _workspace_operation_lease(manifest_path, run_id, "recovery"):
+        return _recover_workspace_merge_locked(manifest_path, run_id, rollback=rollback)
+
+
+def _recover_workspace_merge_locked(manifest_path: Path, run_id: str, *, rollback: bool) -> list[str]:
+    """Reconcile journal entries after an interrupted integration; never reset an unexpected HEAD."""
+    manifest, _run_dir, state = load_run_state(manifest_path, run_id)
+    if any(item.get("status") == "running" for item in state["tasks"].values()):
+        raise ValueError("cannot recover while workspace tasks are still running")
+    messages: list[str] = []
+    journal = state.get("merge_journal", [])
+    if not journal:
+        return ["No merge journal entries need recovery."]
+    managers: dict[str, WorktreeManager] = {}
+    for entry in journal:
+        if entry.get("status") not in {"started", "merged", "recovery_required"}:
+            continue
+        repository_id = entry.get("repository")
+        if repository_id not in manifest.repositories:
+            messages.append(f"RECOVERY REQUIRED {entry.get('task_id')}: unknown repository in merge journal")
+            continue
+        if repository_id not in managers:
+            repo_root = manifest.repository_path(manifest_path.resolve(), repository_id)
+            config = load_config(repo_root)
+            managers[repository_id] = WorktreeManager(
+                repo_root,
+                pool_size=config.deployment.worktree_pool_size,
+                merge_gate=config.merge_gate,
+                require_merge_gate=config.security.require_merge_gate,
+                blocked_commands=config.security.blocked_commands,
+            )
+        manager = managers[repository_id]
+        task_id = entry["task_id"]
+        code, head, err = asyncio.run(manager._git("rev-parse", "HEAD"))
+        status_code, status, status_err = asyncio.run(manager._git("status", "--porcelain"))
+        if code != 0 or status_code != 0 or status.strip():
+            message = f"RECOVERY REQUIRED {task_id}: repository is unavailable or dirty ({err or status_err or status.strip()})"
+            entry["recovery_error"] = message
+            entry["status"] = "recovery_required"
+            messages.append(message)
+            continue
+        head = head.strip()
+        original_head = entry.get("original_head")
+        if head == original_head:
+            entry["status"] = "not_applied"
+            entry["recovered_at"] = _now()
+            if state["tasks"].get(task_id, {}).get("status") == "merging":
+                state["tasks"][task_id]["status"] = "merge_ready"
+            messages.append(f"NOT APPLIED {task_id}: integration HEAD is unchanged")
+            continue
+
+        log_code, log, log_err = asyncio.run(
+            manager._git("log", "--format=%H%x09%s", "--first-parent", f"{original_head}..{head}")
+        )
+        subject = f"merge: integrate {entry.get('branch')} via orch Merge Gate"
+        match_sha = next(
+            (line.split("\t", 1)[0] for line in log.splitlines() if "\t" in line and line.split("\t", 1)[1] == subject),
+            None,
+        ) if log_code == 0 else None
+        if not match_sha:
+            message = f"RECOVERY REQUIRED {task_id}: HEAD moved but the journaled merge commit was not found ({log_err})"
+            entry["recovery_error"] = message
+            entry["status"] = "recovery_required"
+            messages.append(message)
+            continue
+        if rollback:
+            if head != match_sha:
+                messages.append(f"ROLLBACK SKIPPED {task_id}: newer commits exist after the journaled merge")
+                continue
+            reset_code, reset_out, reset_err = asyncio.run(manager._git("reset", "--hard", original_head))
+            if reset_code != 0:
+                messages.append(f"ROLLBACK FAILED {task_id}: {reset_err or reset_out}")
+                entry["status"] = "recovery_required"
+                continue
+            entry["status"] = "rolled_back"
+            entry["rolled_back_at"] = _now()
+            state["tasks"][task_id]["status"] = "merge_ready"
+            state["tasks"][task_id]["merge_error"] = "Merge rolled back by workspace recovery."
+            messages.append(f"ROLLED BACK {task_id} to {original_head}")
+        else:
+            entry["status"] = "merged"
+            entry["merge_head"] = match_sha
+            entry["recovered_at"] = _now()
+            state["tasks"][task_id]["status"] = "merged"
+            state["tasks"][task_id]["merge_error"] = ""
+            messages.append(f"RECOVERED {task_id} as merged at {match_sha}")
+    statuses = {item["status"] for item in state["tasks"].values()}
+    state["status"] = "merged" if statuses == {"merged"} else "partial" if "merged" in statuses else "ready_for_review"
+    _save_external_state(manifest_path, run_id, state)
+    return messages
 
 
 def render_workspace_status(state: dict[str, Any]) -> str:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import hmac
 import ipaddress
@@ -9,6 +10,7 @@ import os
 import re
 import subprocess
 import ssl
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -17,7 +19,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from orch.security import sanitized_process_environment
-from orch.storage import BlackboardStore
+from orch.storage import BlackboardStore, SharedStateConflict
 
 
 def repository_namespace(repo_root: Path) -> str:
@@ -100,6 +102,18 @@ class RemoteLeaseCoordinator:
     async def release(self, key: str, owner: str) -> None:
         await self._request("release", key=key, owner=owner)
 
+    async def acquire_file_lock(self, namespace: str, path: str, owner: str, intent: str, ttl_seconds: int) -> tuple[bool, str]:
+        key = f"{namespace}:file:{hashlib.sha256(path.encode()).hexdigest()}"
+        return await self.acquire(key, owner, intent, ttl_seconds)
+
+    async def renew_file_lock(self, namespace: str, path: str, owner: str, ttl_seconds: int) -> bool:
+        key = f"{namespace}:file:{hashlib.sha256(path.encode()).hexdigest()}"
+        return await self.renew(key, owner, ttl_seconds)
+
+    async def release_file_lock(self, namespace: str, path: str, owner: str) -> None:
+        key = f"{namespace}:file:{hashlib.sha256(path.encode()).hexdigest()}"
+        await self.release(key, owner)
+
     def blackboard_publish(self, namespace: str, agent_id: str, provider: str, model: str,
                            event_type: str, payload: dict[str, Any], contract_key: str | None = None) -> int:
         result = self._request_sync(
@@ -124,32 +138,126 @@ class RemoteLeaseCoordinator:
             response.raise_for_status()
             return response.json()
 
+    async def get_workspace_state(self, namespace: str, run_id: str) -> tuple[int, dict[str, Any]] | None:
+        return await asyncio.to_thread(self.get_workspace_state_sync, namespace, run_id)
+
+    def get_workspace_state_sync(self, namespace: str, run_id: str) -> tuple[int, dict[str, Any]] | None:
+        result = self._request_sync("/v1/workspaces/get", namespace=namespace, run_id=run_id)
+        return (int(result["revision"]), result["state"]) if result.get("state") is not None else None
+
+    async def put_workspace_state(
+        self, namespace: str, run_id: str, state: dict[str, Any], expected_revision: int | None
+    ) -> int:
+        return await asyncio.to_thread(
+            self.put_workspace_state_sync, namespace, run_id, state, expected_revision
+        )
+
+    def put_workspace_state_sync(
+        self, namespace: str, run_id: str, state: dict[str, Any], expected_revision: int | None
+    ) -> int:
+        try:
+            result = self._request_sync(
+                "/v1/workspaces/put", namespace=namespace, run_id=run_id,
+                state=state, expected_revision=expected_revision,
+            )
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 409:
+                raise SharedStateConflict("remote workspace state revision changed") from exc
+            raise
+        return int(result["revision"])
+
+    async def put_workspace_artifact(
+        self, namespace: str, run_id: str, task_id: str, artifact_path: str, content: bytes
+    ) -> None:
+        encoded = base64.b64encode(content).decode("ascii")
+        await asyncio.to_thread(
+            self._request_sync, "/v1/workspaces/artifact/put", namespace=namespace,
+            run_id=run_id, task_id=task_id, artifact_path=artifact_path, content=encoded,
+        )
+
+    async def get_workspace_artifact(
+        self, namespace: str, run_id: str, task_id: str, artifact_path: str
+    ) -> bytes | None:
+        result = await asyncio.to_thread(
+            self._request_sync, "/v1/workspaces/artifact/get", namespace=namespace,
+            run_id=run_id, task_id=task_id, artifact_path=artifact_path,
+        )
+        value = result.get("content")
+        return base64.b64decode(value, validate=True) if value is not None else None
+
 
 class CoordinatedBlackboard:
-    """Use remote shared events while keeping file locks local to the checkout."""
+    """Route repo-scoped file leases and Blackboard events through local or remote coordination."""
 
-    def __init__(self, local_store: BlackboardStore, coordinator: RemoteLeaseCoordinator, namespace: str) -> None:
+    def __init__(
+        self,
+        local_store: BlackboardStore,
+        coordinator: LocalLeaseCoordinator | RemoteLeaseCoordinator,
+        namespace: str,
+    ) -> None:
         self.local_store = local_store
         self.coordinator = coordinator
         self.namespace = namespace
         self.redactor = local_store.redactor
+        self._lock_owners: dict[tuple[str, str], str] = {}
 
     def acquire_lock(self, file_path: str, agent_id: str, intent: str, ttl_seconds: int = 120) -> tuple[bool, str]:
-        return self.local_store.acquire_lock(file_path, agent_id, intent, ttl_seconds)
+        owner = f"{agent_id}:{uuid.uuid4().hex}"
+        if isinstance(self.coordinator, RemoteLeaseCoordinator):
+            acquired, message = _run_coro_sync(
+                self.coordinator.acquire_file_lock(self.namespace, file_path, owner, intent, ttl_seconds)
+            )
+        else:
+            acquired, message = self.local_store.acquire_lock(
+                f"{self.namespace}:file:{file_path}", owner, intent, ttl_seconds
+            )
+        if acquired:
+            self._lock_owners[(file_path, agent_id)] = owner
+        return acquired, message
 
     def release_lock(self, file_path: str, agent_id: str) -> None:
-        self.local_store.release_lock(file_path, agent_id)
+        owner = self._lock_owners.pop((file_path, agent_id), None)
+        if owner is None:
+            return
+        if isinstance(self.coordinator, RemoteLeaseCoordinator):
+            _run_coro_sync(self.coordinator.release_file_lock(self.namespace, file_path, owner))
+        else:
+            self.local_store.release_lock(f"{self.namespace}:file:{file_path}", owner)
+
+    def renew_lock(self, file_path: str, agent_id: str, ttl_seconds: int = 120) -> bool:
+        owner = self._lock_owners.get((file_path, agent_id))
+        if owner is None:
+            return False
+        if isinstance(self.coordinator, RemoteLeaseCoordinator):
+            return _run_coro_sync(
+                self.coordinator.renew_file_lock(self.namespace, file_path, owner, ttl_seconds)
+            )
+        return self.local_store.renew_lock(f"{self.namespace}:file:{file_path}", owner, ttl_seconds)
 
     def publish_event(self, agent_id: str, provider: str, model: str, event_type: str,
                       payload: dict[str, Any], contract_key: str | None = None) -> int:
+        if isinstance(self.coordinator, LocalLeaseCoordinator):
+            return self.local_store.publish_event(agent_id, provider, model, event_type, payload, contract_key)
         clean_json, _count = self.redactor.redact(json.dumps(payload, ensure_ascii=False))
         clean_payload = json.loads(clean_json)
-        return self.coordinator.blackboard_publish(
-            self.namespace, agent_id, provider, model, event_type, clean_payload, contract_key
-        )
+        return self.coordinator.blackboard_publish(self.namespace, agent_id, provider, model, event_type,
+                                                   clean_payload, contract_key)
 
     def get_delta_events(self, last_seen_id: int, exclude_agent: str | None = None) -> list[dict[str, Any]]:
+        if isinstance(self.coordinator, LocalLeaseCoordinator):
+            return self.local_store.get_delta_events(last_seen_id, exclude_agent)
         return self.coordinator.blackboard_events(self.namespace, last_seen_id, exclude_agent)
+
+
+def _run_coro_sync(coro: Any) -> Any:
+    import concurrent.futures
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
 
 
 async def acquire_capacity_slot(
@@ -192,6 +300,8 @@ def serve_coordination(
     token = os.getenv("ORCH_COORDINATION_TOKEN", "")
     if len(token) < 32:
         raise ValueError("Set ORCH_COORDINATION_TOKEN to a secret of at least 32 characters before starting the service")
+    acl_path = os.getenv("ORCH_COORDINATION_CLIENTS_FILE", "").strip()
+    clients = _load_clients_file(Path(acl_path).expanduser()) if acl_path else []
     if bool(certfile) != bool(keyfile):
         raise ValueError("Provide both --certfile and --keyfile to enable TLS")
     try:
@@ -204,14 +314,15 @@ def serve_coordination(
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
-            actual_auth = self.headers.get("Authorization", "").encode("utf-8")
-            expected_auth = f"Bearer {token}".encode("utf-8")
-            if not hmac.compare_digest(actual_auth, expected_auth):
+            principal = _authenticate(self.headers.get("Authorization", ""), token, clients)
+            if principal is None:
                 self._respond(401, {"error": "unauthorized"})
                 return
             if self.path not in {
                 "/v1/leases/acquire", "/v1/leases/renew", "/v1/leases/release",
                 "/v1/blackboard/publish", "/v1/blackboard/read",
+                "/v1/workspaces/get", "/v1/workspaces/put",
+                "/v1/workspaces/artifact/put", "/v1/workspaces/artifact/get",
             }:
                 self._respond(404, {"error": "not found"})
                 return
@@ -220,8 +331,49 @@ def serve_coordination(
                 if size < 1 or size > 1_048_576:
                     raise ValueError("invalid request size")
                 payload = json.loads(self.rfile.read(size))
+                if not isinstance(payload, dict):
+                    raise ValueError("request body must be a JSON object")
+                if self.path.startswith("/v1/workspaces/"):
+                    namespace = _valid_namespace(payload.get("namespace"))
+                    _authorize(principal, "workspace", namespace)
+                    run_id = _valid_run_id(payload.get("run_id"))
+                    if self.path == "/v1/workspaces/get":
+                        stored = store.get_shared_workspace_state(namespace, run_id)
+                        self._respond(200, {"revision": stored[0] if stored else None,
+                                            "state": stored[1] if stored else None})
+                        return
+                    if self.path == "/v1/workspaces/put":
+                        state = payload.get("state")
+                        expected = payload.get("expected_revision")
+                        if not isinstance(state, dict) or (expected is not None and (not isinstance(expected, int) or expected < 0)):
+                            raise ValueError("state must be an object and expected_revision must be null or non-negative")
+                        if state.get("run_id") != run_id:
+                            raise ValueError("workspace state run_id does not match request")
+                        try:
+                            revision = store.put_shared_workspace_state(namespace, run_id, state, expected)
+                        except SharedStateConflict as exc:
+                            self._respond(409, {"error": str(exc)})
+                            return
+                        self._respond(200, {"revision": revision})
+                        return
+                    task_id = _valid_task_id(payload.get("task_id"))
+                    artifact_path = _valid_artifact_path(payload.get("artifact_path"))
+                    if self.path.endswith("/put"):
+                        encoded = payload.get("content")
+                        if not isinstance(encoded, str):
+                            raise ValueError("artifact content must be base64 text")
+                        content = base64.b64decode(encoded, validate=True)
+                        if len(content) > 128 * 1024:
+                            raise ValueError("workspace artifact exceeds the 128 KiB limit")
+                        store.put_shared_workspace_artifact(namespace, run_id, task_id, artifact_path, content)
+                        self._respond(200, {"stored": True})
+                    else:
+                        content = store.get_shared_workspace_artifact(namespace, run_id, task_id, artifact_path)
+                        self._respond(200, {"content": base64.b64encode(content).decode("ascii") if content is not None else None})
+                    return
                 if self.path == "/v1/blackboard/publish":
                     namespace = _valid_namespace(payload.get("namespace"))
+                    _authorize(principal, "blackboard", namespace)
                     agent_id = _valid_text(payload.get("agent_id"), "agent_id", 128)
                     provider = _valid_text(payload.get("provider", "unknown"), "provider", 80)
                     model = _valid_text(payload.get("model", "unknown"), "model", 160)
@@ -243,6 +395,7 @@ def serve_coordination(
                     return
                 if self.path == "/v1/blackboard/read":
                     namespace = _valid_namespace(payload.get("namespace"))
+                    _authorize(principal, "blackboard", namespace)
                     last_seen_id = payload.get("last_seen_id", 0)
                     if not isinstance(last_seen_id, int) or last_seen_id < 0:
                         raise ValueError("last_seen_id must be a non-negative integer")
@@ -262,8 +415,10 @@ def serve_coordination(
                     self._respond(200, {"events": scoped})
                     return
                 key, owner = payload["key"], payload["owner"]
-                if not isinstance(key, str) or not key.startswith("repo:") or len(key) > 512:
+                if not isinstance(key, str) or not re.match(r"^(repo|workspace):", key) or len(key) > 512:
                     raise ValueError("invalid lease key")
+                namespace = _namespace_from_key(key)
+                _authorize(principal, "leases", namespace)
                 if not isinstance(owner, str) or not owner or len(owner) > 256:
                     raise ValueError("invalid lease owner")
                 action = self.path.rsplit("/", 1)[-1]
@@ -278,6 +433,8 @@ def serve_coordination(
                 else:
                     store.release_lock(key, owner)
                     self._respond(200, {"released": True})
+            except PermissionError as exc:
+                self._respond(403, {"error": str(exc)})
             except (KeyError, TypeError, ValueError, UnicodeError, json.JSONDecodeError) as exc:
                 self._respond(400, {"error": str(exc)})
 
@@ -310,6 +467,107 @@ def worktree_lease_key(namespace: str, agent_id: str) -> str:
     return f"{namespace}:worktree:{agent_id}"
 
 
+def _load_clients_file(path: Path) -> list[dict[str, Any]]:
+    try:
+        content = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"cannot read coordination client ACL file '{path}': {exc}") from exc
+    if not isinstance(content, dict) or not isinstance(content.get("clients"), list):
+        raise ValueError("coordination client ACL file must contain a 'clients' array")
+    clients: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    seen_hashes: set[str] = set()
+    for item in content["clients"]:
+        if not isinstance(item, dict):
+            raise ValueError("each coordination client must be an object")
+        client_id = _valid_text(item.get("id"), "client id", 80)
+        token_hash = item.get("token_sha256")
+        if not isinstance(token_hash, str) or not re.fullmatch(r"[a-f0-9]{64}", token_hash):
+            raise ValueError(f"client '{client_id}' needs a lowercase SHA-256 token_sha256")
+        namespaces = item.get("namespaces")
+        permissions = item.get("permissions")
+        if not isinstance(namespaces, list) or not namespaces or not all(
+            isinstance(value, str)
+            and (value in {"*", "repo:*", "workspace:*"} or _is_valid_namespace(value))
+            for value in namespaces
+        ):
+            raise ValueError(f"client '{client_id}' needs namespaces with valid ids or '*'")
+        if (
+            not isinstance(permissions, list)
+            or not permissions
+            or not all(isinstance(permission, str) for permission in permissions)
+            or not set(permissions) <= {"leases", "blackboard", "workspace"}
+        ):
+            raise ValueError(f"client '{client_id}' has invalid permissions")
+        if client_id in seen_ids or token_hash in seen_hashes:
+            raise ValueError("coordination client ids and token hashes must be unique")
+        seen_ids.add(client_id)
+        seen_hashes.add(token_hash)
+        clients.append({"id": client_id, "token_sha256": token_hash, "namespaces": namespaces,
+                        "permissions": set(permissions)})
+    if not clients:
+        raise ValueError("coordination client ACL file must define at least one client")
+    return clients
+
+
+def _authenticate(authorization: str, admin_token: str, clients: list[dict[str, Any]]) -> dict[str, Any] | None:
+    scheme, _, token = authorization.partition(" ")
+    if scheme.lower() != "bearer" or not token:
+        return None
+    if hmac.compare_digest(token, admin_token):
+        return {"id": "admin", "permissions": {"leases", "blackboard", "workspace"}, "namespaces": ["*"]}
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    for client in clients:
+        if hmac.compare_digest(token_hash, client["token_sha256"]):
+            return client
+    return None
+
+
+def _authorize(principal: dict[str, Any], permission: str, namespace: str) -> None:
+    if permission not in principal["permissions"]:
+        raise PermissionError(f"client '{principal['id']}' lacks '{permission}' permission")
+    allowed_namespaces = principal["namespaces"]
+    allowed = (
+        "*" in allowed_namespaces
+        or namespace in allowed_namespaces
+        or any(pattern.endswith(":*") and namespace.startswith(pattern[:-1]) for pattern in allowed_namespaces)
+    )
+    if not allowed:
+        raise PermissionError(f"client '{principal['id']}' is not allowed to access namespace '{namespace}'")
+
+
+def _is_valid_namespace(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"(?:repo|workspace):[a-f0-9]{24}", value) is not None
+
+
+def _namespace_from_key(key: str) -> str:
+    match = re.match(r"^((?:repo|workspace):[^:]+):", key)
+    if not match:
+        raise ValueError("lease key must begin with a coordination namespace")
+    return match.group(1)
+
+
+def _valid_run_id(value: Any) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{12}", value):
+        raise ValueError("run_id must be the 12-character workspace run id")
+    return value
+
+
+def _valid_task_id(value: Any) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}", value):
+        raise ValueError("invalid workspace task id")
+    return value
+
+
+def _valid_artifact_path(value: Any) -> str:
+    if not isinstance(value, str) or not value or len(value) > 512 or "\\" in value:
+        raise ValueError("invalid workspace artifact path")
+    parts = value.split("/")
+    if any(part in {"", ".", ".."} for part in parts):
+        raise ValueError("invalid workspace artifact path")
+    return value
+
+
 def _valid_ttl(value: Any) -> int:
     try:
         ttl = int(value)
@@ -321,7 +579,7 @@ def _valid_ttl(value: Any) -> int:
 
 
 def _valid_namespace(value: Any) -> str:
-    if not isinstance(value, str) or not re.fullmatch(r"repo:[a-f0-9]{24}", value):
+    if not _is_valid_namespace(value):
         raise ValueError("invalid coordination namespace")
     return value
 
