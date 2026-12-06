@@ -38,11 +38,26 @@ class SharedStateConflict(RuntimeError):
     """Raised when a compare-and-swap update used a stale workspace revision."""
 
 
+class CoordinationQuotaExceeded(RuntimeError):
+    """Raised when a namespace or workspace reaches a configured storage quota."""
+
+    def __init__(self, message: str, status_code: int = 413) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
 class BlackboardStore:
     """SQLite WAL state store for shared Blackboard events, file locks, and per-model history."""
 
-    def __init__(self, db_path: Path, redactor: SecretRedactor | None = None) -> None:
+    def __init__(
+        self,
+        db_path: Path,
+        redactor: SecretRedactor | None = None,
+        *,
+        max_database_bytes: int | None = None,
+    ) -> None:
         self.db_path = db_path
+        self.max_database_bytes = max_database_bytes
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.redactor = redactor or SecretRedactor()
         self._subscribers: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]] = []
@@ -54,6 +69,10 @@ class BlackboardStore:
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA busy_timeout=5000;")
+        if self.max_database_bytes is not None:
+            page_size = int(conn.execute("PRAGMA page_size").fetchone()[0])
+            max_pages = max(1, self.max_database_bytes // page_size)
+            conn.execute(f"PRAGMA max_page_count={max_pages}")
         return conn
 
     def _init_schema(self) -> None:
@@ -63,6 +82,7 @@ class BlackboardStore:
                 CREATE TABLE IF NOT EXISTS blackboard_events (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     ts REAL NOT NULL,
+                    coordination_namespace TEXT,
                     agent_id TEXT NOT NULL,
                     provider TEXT NOT NULL,
                     model TEXT NOT NULL,
@@ -123,10 +143,30 @@ class BlackboardStore:
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_bb_agent ON blackboard_events(agent_id);
+                CREATE INDEX IF NOT EXISTS idx_bb_ts ON blackboard_events(ts);
                 CREATE INDEX IF NOT EXISTS idx_hist_model ON model_history(provider, routed_model);
                 CREATE INDEX IF NOT EXISTS idx_hist_session ON model_history(session_id);
+                CREATE INDEX IF NOT EXISTS idx_workspace_state_updated ON shared_workspace_state(updated_at);
                 """
             )
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(blackboard_events)")}
+            if "coordination_namespace" not in columns:
+                conn.execute("ALTER TABLE blackboard_events ADD COLUMN coordination_namespace TEXT")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_bb_namespace_id ON blackboard_events(coordination_namespace, id)"
+            )
+            legacy_rows = conn.execute(
+                "SELECT id, agent_id FROM blackboard_events WHERE coordination_namespace IS NULL AND instr(agent_id, '|') > 0"
+            ).fetchall()
+            migrated = []
+            for row in legacy_rows:
+                namespace = row["agent_id"].split("|", 1)[0]
+                if namespace.startswith(("repo:", "workspace:")):
+                    migrated.append((namespace, row["id"]))
+            if migrated:
+                conn.executemany(
+                    "UPDATE blackboard_events SET coordination_namespace=? WHERE id=?", migrated
+                )
 
     def subscribe(self) -> asyncio.Queue[dict[str, Any]]:
         loop = asyncio.get_running_loop()
@@ -156,21 +196,37 @@ class BlackboardStore:
         event_type: str,
         payload: dict[str, Any],
         contract_key: str | None = None,
+        coordination_namespace: str | None = None,
+        max_namespace_events: int | None = None,
     ) -> int:
         raw_json = json.dumps(payload, ensure_ascii=False)
         clean_json, redacted_count = self.redactor.redact(raw_json)
         now = time.time()
 
         with self._connect() as conn:
+            if coordination_namespace is not None and max_namespace_events is not None:
+                conn.execute("BEGIN IMMEDIATE")
+                count = conn.execute(
+                    "SELECT COUNT(*) FROM blackboard_events WHERE coordination_namespace=?",
+                    (coordination_namespace,),
+                ).fetchone()[0]
+                if count >= max_namespace_events:
+                    conn.execute("ROLLBACK")
+                    raise CoordinationQuotaExceeded(
+                        f"namespace reached its limit of {max_namespace_events} retained Blackboard events",
+                        status_code=429,
+                    )
             cur = conn.execute(
                 """
                 INSERT INTO blackboard_events
-                (ts, agent_id, provider, model, event_type, contract_key, payload_json, redacted_count)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                (ts, coordination_namespace, agent_id, provider, model, event_type, contract_key, payload_json, redacted_count)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (now, agent_id, provider, model, event_type, contract_key, clean_json, redacted_count),
+                (now, coordination_namespace, agent_id, provider, model, event_type, contract_key, clean_json, redacted_count),
             )
             event_id = int(cur.lastrowid)
+            if coordination_namespace is not None and max_namespace_events is not None:
+                conn.execute("COMMIT")
 
         event_dict = {
             "id": event_id,
@@ -186,17 +242,34 @@ class BlackboardStore:
         self._notify(event_dict)
         return event_id
 
-    def get_delta_events(self, last_seen_id: int, exclude_agent: str | None = None) -> list[dict[str, Any]]:
+    def get_delta_events(
+        self,
+        last_seen_id: int,
+        exclude_agent: str | None = None,
+        *,
+        coordination_namespace: str | None = None,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
         with self._connect() as conn:
-            if exclude_agent:
+            if coordination_namespace and exclude_agent:
                 rows = conn.execute(
-                    "SELECT * FROM blackboard_events WHERE id > ? AND agent_id != ? ORDER BY id ASC",
-                    (last_seen_id, exclude_agent),
+                    "SELECT * FROM blackboard_events WHERE coordination_namespace=? AND id > ? AND agent_id != ? ORDER BY id ASC LIMIT ?",
+                    (coordination_namespace, last_seen_id, f"{coordination_namespace}|{exclude_agent}", limit if limit is not None else -1),
+                ).fetchall()
+            elif coordination_namespace:
+                rows = conn.execute(
+                    "SELECT * FROM blackboard_events WHERE coordination_namespace=? AND id > ? ORDER BY id ASC LIMIT ?",
+                    (coordination_namespace, last_seen_id, limit if limit is not None else -1),
+                ).fetchall()
+            elif exclude_agent:
+                rows = conn.execute(
+                    "SELECT * FROM blackboard_events WHERE id > ? AND agent_id != ? ORDER BY id ASC LIMIT ?",
+                    (last_seen_id, exclude_agent, limit if limit is not None else -1),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM blackboard_events WHERE id > ? ORDER BY id ASC",
-                    (last_seen_id,),
+                    "SELECT * FROM blackboard_events WHERE id > ? ORDER BY id ASC LIMIT ?",
+                    (last_seen_id, limit if limit is not None else -1),
                 ).fetchall()
 
         return [
@@ -325,6 +398,39 @@ class BlackboardStore:
             cur = conn.execute("DELETE FROM model_history WHERE ts < ?", (cutoff,))
             return cur.rowcount
 
+    def prune_coordination_data(self, retention_days: int) -> dict[str, int]:
+        cutoff = time.time() - retention_days * 86400
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            old_states = conn.execute(
+                "SELECT namespace, run_id, state_json FROM shared_workspace_state WHERE updated_at < ?",
+                (cutoff,),
+            ).fetchall()
+            expired_runs: list[tuple[str, str]] = []
+            for row in old_states:
+                try:
+                    state = json.loads(row["state_json"])
+                except json.JSONDecodeError:
+                    state = {}
+                tasks = state.get("tasks", {}) if isinstance(state, dict) else {}
+                active = isinstance(tasks, dict) and any(
+                    isinstance(task, dict) and task.get("status") == "running" for task in tasks.values()
+                )
+                if not active:
+                    expired_runs.append((row["namespace"], row["run_id"]))
+            artifact_delete = conn.executemany(
+                "DELETE FROM shared_workspace_artifacts WHERE namespace=? AND run_id=?", expired_runs
+            )
+            artifacts = artifact_delete.rowcount
+            state_delete = conn.executemany(
+                "DELETE FROM shared_workspace_state WHERE namespace=? AND run_id=?", expired_runs
+            )
+            states = state_delete.rowcount
+            events = conn.execute("DELETE FROM blackboard_events WHERE ts < ?", (cutoff,)).rowcount
+            locks = conn.execute("DELETE FROM file_locks WHERE lease_expires_at <= ?", (time.time(),)).rowcount
+            conn.execute("COMMIT")
+            return {"artifacts": artifacts, "states": states, "events": events, "locks": locks}
+
     def get_shared_workspace_state(self, namespace: str, run_id: str) -> tuple[int, dict[str, Any]] | None:
         with self._connect() as conn:
             row = conn.execute(
@@ -336,7 +442,14 @@ class BlackboardStore:
         return int(row["revision"]), json.loads(row["state_json"])
 
     def put_shared_workspace_state(
-        self, namespace: str, run_id: str, state: dict[str, Any], expected_revision: int | None
+        self,
+        namespace: str,
+        run_id: str,
+        state: dict[str, Any],
+        expected_revision: int | None,
+        *,
+        max_runs_per_namespace: int | None = None,
+        max_state_bytes: int | None = None,
     ) -> int:
         encoded = json.dumps(state, ensure_ascii=False)
         with self._connect() as conn:
@@ -349,6 +462,19 @@ class BlackboardStore:
             if actual_revision != expected_revision:
                 conn.execute("ROLLBACK")
                 raise SharedStateConflict(f"workspace state changed (expected revision {expected_revision}, found {actual_revision})")
+            if max_state_bytes is not None and len(encoded.encode("utf-8")) > max_state_bytes:
+                conn.execute("ROLLBACK")
+                raise CoordinationQuotaExceeded(f"workspace state exceeds its {max_state_bytes}-byte limit")
+            if row is None and max_runs_per_namespace is not None:
+                count = conn.execute(
+                    "SELECT COUNT(*) FROM shared_workspace_state WHERE namespace=?", (namespace,)
+                ).fetchone()[0]
+                if count >= max_runs_per_namespace:
+                    conn.execute("ROLLBACK")
+                    raise CoordinationQuotaExceeded(
+                        f"namespace reached its limit of {max_runs_per_namespace} retained workspace runs",
+                        status_code=429,
+                    )
             revision = (actual_revision or 0) + 1
             conn.execute(
                 """INSERT INTO shared_workspace_state(namespace,run_id,revision,state_json,updated_at)
@@ -360,15 +486,42 @@ class BlackboardStore:
         return revision
 
     def put_shared_workspace_artifact(
-        self, namespace: str, run_id: str, task_id: str, artifact_path: str, content: bytes
+        self,
+        namespace: str,
+        run_id: str,
+        task_id: str,
+        artifact_path: str,
+        content: bytes,
+        *,
+        max_artifacts: int,
+        max_total_bytes: int,
     ) -> None:
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                """SELECT length(content) FROM shared_workspace_artifacts
+                   WHERE namespace=? AND run_id=? AND task_id=? AND artifact_path=?""",
+                (namespace, run_id, task_id, artifact_path),
+            ).fetchone()
+            totals = conn.execute(
+                """SELECT COUNT(*), COALESCE(SUM(length(content)), 0) FROM shared_workspace_artifacts
+                   WHERE namespace=? AND run_id=?""",
+                (namespace, run_id),
+            ).fetchone()
+            item_count = int(totals[0]) + (0 if existing else 1)
+            total_bytes = int(totals[1]) - (int(existing[0]) if existing else 0) + len(content)
+            if item_count > max_artifacts or total_bytes > max_total_bytes:
+                conn.execute("ROLLBACK")
+                raise CoordinationQuotaExceeded(
+                    f"workspace artifact quota exceeded ({max_artifacts} files, {max_total_bytes} bytes)"
+                )
             conn.execute(
                 """INSERT INTO shared_workspace_artifacts(namespace,run_id,task_id,artifact_path,content,updated_at)
                    VALUES(?,?,?,?,?,?) ON CONFLICT(namespace,run_id,task_id,artifact_path) DO UPDATE SET
                    content=excluded.content,updated_at=excluded.updated_at""",
                 (namespace, run_id, task_id, artifact_path, content, time.time()),
             )
+            conn.execute("COMMIT")
 
     def get_shared_workspace_artifact(
         self, namespace: str, run_id: str, task_id: str, artifact_path: str

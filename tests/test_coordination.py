@@ -6,12 +6,19 @@ import json
 import os
 import socket
 import sys
+import threading
 from pathlib import Path
+from http.server import BaseHTTPRequestHandler
 
 import httpx
 import pytest
 
-from orch.coordination import CoordinatedBlackboard, RemoteLeaseCoordinator, serve_coordination
+from orch.coordination import (
+    CoordinatedBlackboard,
+    RemoteLeaseCoordinator,
+    _BoundedThreadingHTTPServer,
+    serve_coordination,
+)
 from orch.storage import BlackboardStore, SharedStateConflict
 
 
@@ -37,7 +44,7 @@ def test_coordination_service_allows_explicit_trusted_proxy_and_token_file(
     class FakeServer:
         server_port = 8766
 
-        def __init__(self, address, _handler) -> None:
+        def __init__(self, address, _handler, _max_workers, *, request_timeout) -> None:
             bound_addresses.append(address)
 
         def serve_forever(self) -> None:
@@ -46,11 +53,90 @@ def test_coordination_service_allows_explicit_trusted_proxy_and_token_file(
         def server_close(self) -> None:
             return
 
-    monkeypatch.setattr("orch.coordination.ThreadingHTTPServer", FakeServer)
+    monkeypatch.setattr("orch.coordination._BoundedThreadingHTTPServer", FakeServer)
 
     serve_coordination(host="0.0.0.0", port=8766, trusted_proxy=True)
 
     assert bound_addresses == [("0.0.0.0", 8766)]
+
+
+def test_bounded_coordination_server_rejects_over_capacity() -> None:
+    started = threading.Event()
+    release_handler = threading.Event()
+
+    class SlowHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            started.set()
+            release_handler.wait(timeout=2)
+            body = b"ok"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except OSError:
+                pass
+
+    server = _BoundedThreadingHTTPServer(("127.0.0.1", 0), SlowHandler, 1, request_timeout=2)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    first = socket.create_connection(server.server_address, timeout=2)
+    second = None
+    try:
+        first.sendall(b"GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        assert started.wait(timeout=1)
+        second = socket.create_connection(server.server_address, timeout=2)
+        second.sendall(b"GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        assert second.recv(128).startswith(b"HTTP/1.1 503 Service Unavailable")
+    finally:
+        release_handler.set()
+        first.close()
+        if second is not None:
+            second.close()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_coordination_service_rate_limits_authenticated_clients(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        token = "rate-limit-test-secret-token-123456789"
+        service_env = os.environ.copy()
+        service_env["ORCH_COORDINATION_DB"] = str(tmp_path / "rate-limit.db")
+        service_env["ORCH_COORDINATION_TOKEN"] = token
+        service_env["ORCH_COORDINATION_RATE_LIMIT_PER_MINUTE"] = "1"
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "orch.cli", "coordination", "serve",
+            "--host", "127.0.0.1", "--port", str(port), env=service_env,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+        )
+        url = f"http://127.0.0.1:{port}"
+        try:
+            async with httpx.AsyncClient(timeout=2) as client:
+                for attempt in range(40):
+                    try:
+                        response = await client.get(url + "/healthz")
+                        if response.status_code == 200:
+                            break
+                    except httpx.ConnectError:
+                        if attempt == 39:
+                            pytest.fail("coordination service did not start")
+                        await asyncio.sleep(0.05)
+                payload = {"namespace": "workspace:" + "f" * 24, "run_id": "123456abcdef"}
+                headers = {"Authorization": f"Bearer {token}"}
+                first = await client.post(url + "/v1/workspaces/get", json=payload, headers=headers)
+                second = await client.post(url + "/v1/workspaces/get", json=payload, headers=headers)
+                assert first.status_code == 200
+                assert second.status_code == 429
+                assert second.headers["Retry-After"]
+        finally:
+            process.terminate()
+            await process.wait()
+
+    asyncio.run(scenario())
 
 
 def test_remote_coordination_service_authenticates_and_serializes_leases(tmp_path: Path) -> None:
@@ -75,6 +161,7 @@ def test_remote_coordination_service_authenticates_and_serializes_leases(tmp_pat
         service_env["ORCH_COORDINATION_DB"] = str(tmp_path / "server.db")
         service_env["ORCH_COORDINATION_TOKEN"] = token
         service_env["ORCH_COORDINATION_CLIENTS_FILE"] = str(acl_file)
+        service_env["ORCH_COORDINATION_MAX_ARTIFACTS_PER_RUN"] = "1"
         process = await asyncio.create_subprocess_exec(
             sys.executable,
             "-m",
@@ -113,6 +200,11 @@ def test_remote_coordination_service_authenticates_and_serializes_leases(tmp_pat
             assert len(events) == 1
             assert events[0]["agent_id"] == "agent-a"
             assert events[0]["payload"] == {"schema": "ok"}
+            for index in range(501):
+                shared.publish_event("agent-a", "provider", "model", "paged_event", {"index": index})
+            paged_events = shared.get_delta_events(0)
+            assert len(paged_events) == 502
+            assert paged_events[-1]["payload"] == {"index": 500}
             isolated = CoordinatedBlackboard(local_store, service, "repo:" + "b" * 24)
             assert isolated.get_delta_events(0) == []
             lock_owner_a = CoordinatedBlackboard(local_store, service, allowed_namespace)
@@ -145,6 +237,9 @@ def test_remote_coordination_service_authenticates_and_serializes_leases(tmp_pat
             assert (await service.get_workspace_state(remote_namespace, "123456abcdef"))[0] == 1
             await service.put_workspace_artifact(remote_namespace, "123456abcdef", "api", "artifacts/api/schema.yaml", b"openapi: 3.1.0\n")
             assert await service.get_workspace_artifact(remote_namespace, "123456abcdef", "api", "artifacts/api/schema.yaml") == b"openapi: 3.1.0\n"
+            with pytest.raises(httpx.HTTPStatusError) as artifact_quota_error:
+                await service.put_workspace_artifact(remote_namespace, "123456abcdef", "web", "artifacts/web/contract.yaml", b"openapi: 3.1.0\n")
+            assert artifact_quota_error.value.response.status_code == 413
 
             unauthorized = RemoteLeaseCoordinator(f"http://127.0.0.1:{port}", "x" * 40)
             with pytest.raises(httpx.HTTPStatusError) as exc_info:

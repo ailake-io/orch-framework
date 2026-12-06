@@ -9,6 +9,7 @@ import yaml
 
 from orch.config import build_default_config, detect_environment, load_config
 from orch.coordination import lease_coordinator, repository_namespace, serve_coordination
+from orch.coordination import RemoteLeaseCoordinator
 from orch.history import HistoryReporter
 from orch.router import OrchestratorEngine
 from orch.storage import BlackboardStore
@@ -121,9 +122,13 @@ def cmd_clean(repo_root: Path, apply: bool) -> None:
         require_merge_gate=cfg.security.require_merge_gate,
         blocked_commands=cfg.security.blocked_commands,
     )
-    results = asyncio.run(
-        manager.cleanup_worktrees(apply=apply, lock_namespace=namespace, coordinator=coordinator)
-    )
+    try:
+        results = asyncio.run(
+            manager.cleanup_worktrees(apply=apply, lock_namespace=namespace, coordinator=coordinator)
+        )
+    finally:
+        if isinstance(coordinator, RemoteLeaseCoordinator):
+            coordinator.close()
     for result in results:
         print(result)
 

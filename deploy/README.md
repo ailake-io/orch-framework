@@ -62,6 +62,8 @@ curl --fail https://SEU_DOMINIO/healthz
 
 O endpoint `/healthz` responde `200` sem autenticação e não expõe estado interno. O Compose reinicia ambos os serviços após reinicialização do host. O volume `coordination_data` contém o SQLite; inclua-o no plano de backup do host. Os volumes `caddy_data` e `caddy_config` guardam certificados e estado do proxy.
 
+O serviço expira eventos, runs/artefatos de workspace e leases vencidos depois de 90 dias, executando a limpeza na inicialização e a cada hora. Por namespace, são aceitos até 250.000 eventos retidos e 256 runs, cada estado com no máximo 512 KiB; por run, até 512 artefatos com no máximo 64 MiB somados (cada artefato continua limitado a 128 KiB). O banco SQLite tem limite global padrão de 5 GiB. O servidor processa até 64 requisições simultâneas, limita cada cliente a 600 requisições por minuto e encerra conexões inativas após 15 segundos. Ajuste esses padrões no `deploy/.env`; a API responde `429` ao atingir limites de quantidade/requisições, `413` ao exceder cotas por objeto/run e `507` quando o banco atingir o limite global.
+
 Para atualizar o servidor após uma alteração no código:
 
 ```bash

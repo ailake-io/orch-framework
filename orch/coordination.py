@@ -2,14 +2,20 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import defaultdict, deque
 import hashlib
 import hmac
 import ipaddress
 import json
+import logging
+import math
 import os
 import re
+import sqlite3
 import subprocess
 import ssl
+import threading
+import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -19,7 +25,10 @@ from urllib.parse import urlsplit
 import httpx
 
 from orch.security import sanitized_process_environment
-from orch.storage import BlackboardStore, SharedStateConflict
+from orch.storage import BlackboardStore, CoordinationQuotaExceeded, SharedStateConflict
+
+MAX_BLACKBOARD_PAGE_SIZE = 500
+MAX_BLACKBOARD_READ_EVENTS = 10000
 
 
 def repository_namespace(repo_root: Path) -> str:
@@ -59,7 +68,8 @@ def coordination_store() -> BlackboardStore:
         state_home = Path(os.getenv("XDG_STATE_HOME", Path.home() / ".local" / "state")).expanduser()
         path = state_home / "orch-framework" / "coordination.db"
     path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-    return BlackboardStore(path)
+    max_database_bytes = _positive_env_int("ORCH_COORDINATION_MAX_DB_BYTES", 5 * 1024**3, 10 * 1024**2, 1024**4)
+    return BlackboardStore(path, max_database_bytes=max_database_bytes)
 
 
 class LocalLeaseCoordinator:
@@ -80,16 +90,12 @@ class RemoteLeaseCoordinator:
     def __init__(self, base_url: str, token: str) -> None:
         self.base_url = base_url.rstrip("/")
         self.token = token
+        self._client = httpx.Client(timeout=httpx.Timeout(10.0, connect=5.0), limits=httpx.Limits(
+            max_connections=32, max_keepalive_connections=16, keepalive_expiry=30.0
+        ))
 
     async def _request(self, action: str, **payload: Any) -> dict[str, Any]:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            response = await client.post(
-                f"{self.base_url}/v1/leases/{action}",
-                json=payload,
-                headers={"Authorization": f"Bearer {self.token}"},
-            )
-            response.raise_for_status()
-            return response.json()
+        return await asyncio.to_thread(self._request_sync, f"/v1/leases/{action}", **payload)
 
     async def acquire(self, key: str, owner: str, intent: str, ttl_seconds: int) -> tuple[bool, str]:
         result = await self._request("acquire", key=key, owner=owner, intent=intent, ttl_seconds=ttl_seconds)
@@ -123,20 +129,29 @@ class RemoteLeaseCoordinator:
         return int(result["event_id"])
 
     def blackboard_events(self, namespace: str, last_seen_id: int, exclude_agent: str | None = None) -> list[dict[str, Any]]:
-        result = self._request_sync(
-            "/v1/blackboard/read", namespace=namespace, last_seen_id=last_seen_id,
-            exclude_agent=exclude_agent,
-        )
-        return result["events"]
+        events: list[dict[str, Any]] = []
+        cursor = last_seen_id
+        while True:
+            result = self._request_sync(
+                "/v1/blackboard/read", namespace=namespace, last_seen_id=cursor,
+                exclude_agent=exclude_agent, limit=MAX_BLACKBOARD_PAGE_SIZE,
+            )
+            page = result["events"]
+            events.extend(page)
+            if len(page) < MAX_BLACKBOARD_PAGE_SIZE or len(events) >= MAX_BLACKBOARD_READ_EVENTS:
+                return events
+            cursor = int(page[-1]["id"])
 
     def _request_sync(self, path: str, **payload: Any) -> dict[str, Any]:
-        with httpx.Client(timeout=10.0) as client:
-            response = client.post(
-                f"{self.base_url}{path}", json=payload,
-                headers={"Authorization": f"Bearer {self.token}"},
-            )
-            response.raise_for_status()
-            return response.json()
+        response = self._client.post(
+            f"{self.base_url}{path}", json=payload,
+            headers={"Authorization": f"Bearer {self.token}"},
+        )
+        response.raise_for_status()
+        return response.json()
+
+    def close(self) -> None:
+        self._client.close()
 
     async def get_workspace_state(self, namespace: str, run_id: str) -> tuple[int, dict[str, Any]] | None:
         return await asyncio.to_thread(self.get_workspace_state_sync, namespace, run_id)
@@ -313,8 +328,27 @@ def serve_coordination(
     if not loopback and not certfile and not trusted_proxy:
         raise ValueError("A non-loopback bind requires TLS certificates or the explicit --trusted-proxy option")
     store = coordination_store()
+    retention_days = _positive_env_int("ORCH_COORDINATION_RETENTION_DAYS", 90, 1, 36500)
+    max_concurrent = _positive_env_int("ORCH_COORDINATION_MAX_CONCURRENT_REQUESTS", 64, 1, 1024)
+    rate_per_minute = _positive_env_int("ORCH_COORDINATION_RATE_LIMIT_PER_MINUTE", 600, 1, 100000)
+    max_events_per_namespace = _positive_env_int("ORCH_COORDINATION_MAX_EVENTS_PER_NAMESPACE", 250000, 1, 10000000)
+    max_database_bytes = _positive_env_int("ORCH_COORDINATION_MAX_DB_BYTES", 5 * 1024**3, 10 * 1024**2, 1024**4)
+    max_workspace_runs_per_namespace = _positive_env_int(
+        "ORCH_COORDINATION_MAX_WORKSPACE_RUNS_PER_NAMESPACE", 256, 1, 100000
+    )
+    max_workspace_state_bytes = _positive_env_int(
+        "ORCH_COORDINATION_MAX_WORKSPACE_STATE_BYTES", 512 * 1024, 1024, 1_048_576
+    )
+    max_artifacts_per_run = _positive_env_int("ORCH_COORDINATION_MAX_ARTIFACTS_PER_RUN", 512, 1, 100000)
+    max_artifact_bytes_per_run = _positive_env_int(
+        "ORCH_COORDINATION_MAX_ARTIFACT_BYTES_PER_RUN", 64 * 1024 * 1024, 128 * 1024, 10 * 1024**3
+    )
+    store.prune_coordination_data(retention_days)
+    rate_limiter = _RequestRateLimiter(rate_per_minute)
 
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
         def do_GET(self) -> None:
             if self.path == "/healthz":
                 self._respond(200, {"status": "ok"})
@@ -323,6 +357,11 @@ def serve_coordination(
 
         def do_POST(self) -> None:
             principal = _authenticate(self.headers.get("Authorization", ""), token, clients)
+            rate_key = principal["id"] if principal else f"unauthenticated:{self.client_address[0]}"
+            allowed, retry_after = rate_limiter.allow(rate_key)
+            if not allowed:
+                self._respond(429, {"error": "request rate limit exceeded"}, {"Retry-After": str(retry_after)})
+                return
             if principal is None:
                 self._respond(401, {"error": "unauthorized"})
                 return
@@ -358,9 +397,17 @@ def serve_coordination(
                         if state.get("run_id") != run_id:
                             raise ValueError("workspace state run_id does not match request")
                         try:
-                            revision = store.put_shared_workspace_state(namespace, run_id, state, expected)
+                            revision = store.put_shared_workspace_state(
+                                namespace, run_id, state, expected,
+                                max_runs_per_namespace=max_workspace_runs_per_namespace,
+                                max_state_bytes=max_workspace_state_bytes,
+                            )
                         except SharedStateConflict as exc:
                             self._respond(409, {"error": str(exc)})
+                            return
+                        except CoordinationQuotaExceeded as exc:
+                            headers = {"Retry-After": "3600"} if exc.status_code == 429 else None
+                            self._respond(exc.status_code, {"error": str(exc)}, headers)
                             return
                         self._respond(200, {"revision": revision})
                         return
@@ -373,7 +420,15 @@ def serve_coordination(
                         content = base64.b64decode(encoded, validate=True)
                         if len(content) > 128 * 1024:
                             raise ValueError("workspace artifact exceeds the 128 KiB limit")
-                        store.put_shared_workspace_artifact(namespace, run_id, task_id, artifact_path, content)
+                        try:
+                            store.put_shared_workspace_artifact(
+                                namespace, run_id, task_id, artifact_path, content,
+                                max_artifacts=max_artifacts_per_run,
+                                max_total_bytes=max_artifact_bytes_per_run,
+                            )
+                        except CoordinationQuotaExceeded as exc:
+                            self._respond(413, {"error": str(exc)})
+                            return
                         self._respond(200, {"stored": True})
                     else:
                         content = store.get_shared_workspace_artifact(namespace, run_id, task_id, artifact_path)
@@ -395,10 +450,16 @@ def serve_coordination(
                     contract_key = payload.get("contract_key")
                     if contract_key is not None and not isinstance(contract_key, str):
                         raise ValueError("contract_key must be text or null")
-                    event_id = store.publish_event(
-                        f"{namespace}|{agent_id}", provider, model, event_type, event_payload,
-                        contract_key[:256] if contract_key else None,
-                    )
+                    try:
+                        event_id = store.publish_event(
+                            f"{namespace}|{agent_id}", provider, model, event_type, event_payload,
+                            contract_key[:256] if contract_key else None,
+                            coordination_namespace=namespace,
+                            max_namespace_events=max_events_per_namespace,
+                        )
+                    except CoordinationQuotaExceeded as exc:
+                        self._respond(exc.status_code, {"error": str(exc)}, {"Retry-After": "3600"})
+                        return
                     self._respond(200, {"event_id": event_id})
                     return
                 if self.path == "/v1/blackboard/read":
@@ -408,19 +469,17 @@ def serve_coordination(
                     if not isinstance(last_seen_id, int) or last_seen_id < 0:
                         raise ValueError("last_seen_id must be a non-negative integer")
                     exclude_agent = payload.get("exclude_agent")
-                    prefix = f"{namespace}|"
-                    events = store.get_delta_events(last_seen_id)
-                    scoped = []
+                    if exclude_agent is not None and not isinstance(exclude_agent, str):
+                        raise ValueError("exclude_agent must be text or null")
+                    limit = _positive_env_int_value(
+                        payload.get("limit", MAX_BLACKBOARD_PAGE_SIZE), "limit", 1, MAX_BLACKBOARD_PAGE_SIZE
+                    )
+                    events = store.get_delta_events(
+                        last_seen_id, exclude_agent, coordination_namespace=namespace, limit=limit
+                    )
                     for event in events:
-                        stored_agent = event["agent_id"]
-                        if not stored_agent.startswith(prefix):
-                            continue
-                        agent_id = stored_agent[len(prefix):]
-                        if exclude_agent and agent_id == exclude_agent:
-                            continue
-                        event["agent_id"] = agent_id
-                        scoped.append(event)
-                    self._respond(200, {"events": scoped})
+                        event["agent_id"] = event["agent_id"].split("|", 1)[-1]
+                    self._respond(200, {"events": events})
                     return
                 key, owner = payload["key"], payload["owner"]
                 if not isinstance(key, str) or not re.match(r"^(repo|workspace):", key) or len(key) > 512:
@@ -445,30 +504,131 @@ def serve_coordination(
                 self._respond(403, {"error": str(exc)})
             except (KeyError, TypeError, ValueError, UnicodeError, json.JSONDecodeError) as exc:
                 self._respond(400, {"error": str(exc)})
+            except sqlite3.OperationalError as exc:
+                message = str(exc).lower()
+                if "full" in message:
+                    self._respond(507, {"error": f"coordination database reached its {max_database_bytes}-byte limit"})
+                else:
+                    self._respond(503, {"error": "coordination database is temporarily busy"}, {"Retry-After": "5"})
 
-        def _respond(self, status: int, payload: dict[str, Any]) -> None:
+        def _respond(self, status: int, payload: dict[str, Any], headers: dict[str, str] | None = None) -> None:
             raw = json.dumps(payload).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))
+            for name, value in (headers or {}).items():
+                self.send_header(name, value)
             self.end_headers()
-            self.wfile.write(raw)
+            try:
+                self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
         def log_message(self, format: str, *args: Any) -> None:
             return
 
-    server = ThreadingHTTPServer((host, port), Handler)
+    server = _BoundedThreadingHTTPServer((host, port), Handler, max_concurrent, request_timeout=15.0)
     if certfile and keyfile:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(certfile, keyfile)
         server.socket = context.wrap_socket(server.socket, server_side=True)
     print(f"Orch coordination service listening on {host}:{server.server_port}")
+    stop_maintenance = threading.Event()
+
+    def maintenance() -> None:
+        while not stop_maintenance.wait(3600):
+            try:
+                store.prune_coordination_data(retention_days)
+            except Exception:
+                logging.getLogger(__name__).exception("Coordination data retention failed")
+
+    maintenance_thread = threading.Thread(target=maintenance, name="orch-coordination-retention", daemon=True)
+    maintenance_thread.start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        stop_maintenance.set()
+        maintenance_thread.join(timeout=2)
         server.server_close()
+
+
+class _RequestRateLimiter:
+    def __init__(self, requests_per_minute: int) -> None:
+        self.requests_per_minute = requests_per_minute
+        self._windows: dict[str, deque[float]] = defaultdict(deque)
+        self._lock = threading.Lock()
+
+    def allow(self, key: str) -> tuple[bool, int]:
+        now = time.monotonic()
+        cutoff = now - 60.0
+        with self._lock:
+            window = self._windows[key]
+            while window and window[0] <= cutoff:
+                window.popleft()
+            if len(window) >= self.requests_per_minute:
+                retry_after = max(1, math.ceil(60.0 - (now - window[0])))
+                return False, retry_after
+            window.append(now)
+            if len(self._windows) > 4096:
+                stale = [client for client, timestamps in self._windows.items() if not timestamps or timestamps[-1] <= cutoff]
+                for client in stale:
+                    self._windows.pop(client, None)
+            return True, 0
+
+
+class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 128
+
+    def __init__(self, server_address: tuple[str, int], handler: Any, max_workers: int, *, request_timeout: float) -> None:
+        self._request_slots = threading.BoundedSemaphore(max_workers)
+        self._request_timeout = request_timeout
+        super().__init__(server_address, handler)
+
+    def get_request(self) -> tuple[Any, Any]:
+        request, client_address = super().get_request()
+        request.settimeout(self._request_timeout)
+        return request, client_address
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._request_slots.acquire(blocking=False):
+            try:
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                )
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._request_slots.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._request_slots.release()
+
+
+def _positive_env_int(name: str, default: int, minimum: int, maximum: int) -> int:
+    return _positive_env_int_value(os.getenv(name, str(default)), name, minimum, maximum)
+
+
+def _positive_env_int_value(value: Any, name: str, minimum: int, maximum: int) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be an integer between {minimum} and {maximum}")
+    try:
+        number = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be an integer between {minimum} and {maximum}") from exc
+    if not minimum <= number <= maximum:
+        raise ValueError(f"{name} must be an integer between {minimum} and {maximum}")
+    return number
 
 
 def _coordination_service_token() -> str:
