@@ -6,7 +6,6 @@ from pathlib import Path
 
 import pytest
 
-from orch.coordination import _RequestRateLimiter
 from orch.storage import BlackboardStore, CoordinationQuotaExceeded
 
 
@@ -131,17 +130,13 @@ def test_coordination_store_applies_database_page_limit(tmp_path: Path) -> None:
     assert max_pages == max_bytes // page_size
 
 
-def test_request_rate_limiter_has_per_client_windows(monkeypatch) -> None:
-    import orch.coordination as coordination
+def test_persisted_rate_limit_is_shared_between_store_instances(tmp_path: Path) -> None:
+    db_path = tmp_path / "shared-rate.db"
+    first = BlackboardStore(db_path)
+    second = BlackboardStore(db_path)
 
-    now = 100.0
-    monkeypatch.setattr(coordination.time, "monotonic", lambda: now)
-    limiter = _RequestRateLimiter(1)
+    assert first.allow_rate_limited_request("client-a", 1) == (True, 0)
+    allowed, retry_after = second.allow_rate_limited_request("client-a", 1)
 
-    assert limiter.allow("client-a") == (True, 0)
-    allowed, retry_after = limiter.allow("client-a")
-    assert not allowed and retry_after == 60
-    assert limiter.allow("client-b") == (True, 0)
-
-    now += 61
-    assert limiter.allow("client-a") == (True, 0)
+    assert not allowed
+    assert retry_after > 0

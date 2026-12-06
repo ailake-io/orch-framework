@@ -19,6 +19,7 @@ dist/
 deploy/coordination-secrets/*
 !deploy/coordination-secrets/clients.example.json
 deploy/coordination-data/
+backups/coordination/
 
 # Editor and operating system files
 .idea/

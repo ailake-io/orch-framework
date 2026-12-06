@@ -2,13 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections import defaultdict, deque
+from collections import Counter
 import hashlib
 import hmac
 import ipaddress
 import json
 import logging
-import math
 import os
 import re
 import sqlite3
@@ -25,7 +24,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from orch.security import sanitized_process_environment
-from orch.storage import BlackboardStore, CoordinationQuotaExceeded, SharedStateConflict
+from orch.storage import BlackboardStore, CoordinationQuotaExceeded, PostgresBlackboardStore, SharedStateConflict
 
 MAX_BLACKBOARD_PAGE_SIZE = 500
 MAX_BLACKBOARD_READ_EVENTS = 10000
@@ -60,7 +59,20 @@ def repository_namespace(repo_root: Path) -> str:
     return f"repo:{digest[:24]}"
 
 
-def coordination_store() -> BlackboardStore:
+def coordination_store() -> BlackboardStore | PostgresBlackboardStore:
+    database_url = os.getenv("ORCH_COORDINATION_DATABASE_URL", "").strip()
+    database_url_file = os.getenv("ORCH_COORDINATION_DATABASE_URL_FILE", "").strip()
+    if database_url and database_url_file:
+        raise ValueError("Set only one of ORCH_COORDINATION_DATABASE_URL or ORCH_COORDINATION_DATABASE_URL_FILE")
+    if database_url_file:
+        try:
+            database_url = Path(database_url_file).expanduser().read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise ValueError(f"cannot read database URL file '{database_url_file}': {exc}") from exc
+    if database_url:
+        if not database_url.startswith(("postgres://", "postgresql://")):
+            raise ValueError("ORCH_COORDINATION_DATABASE_URL must use postgres:// or postgresql://")
+        return PostgresBlackboardStore(database_url)
     configured = os.getenv("ORCH_COORDINATION_DB")
     if configured:
         path = Path(configured).expanduser()
@@ -344,21 +356,45 @@ def serve_coordination(
         "ORCH_COORDINATION_MAX_ARTIFACT_BYTES_PER_RUN", 64 * 1024 * 1024, 128 * 1024, 10 * 1024**3
     )
     store.prune_coordination_data(retention_days)
-    rate_limiter = _RequestRateLimiter(rate_per_minute)
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
         def do_GET(self) -> None:
+            self._request_started = time.monotonic()
             if self.path == "/healthz":
                 self._respond(200, {"status": "ok"})
+            elif self.path == "/readyz":
+                try:
+                    with store._connect() as conn:
+                        conn.execute("SELECT 1").fetchone()
+                    self._respond(200, {"status": "ready"})
+                except Exception:
+                    self._respond(503, {"status": "not ready"})
+            elif self.path == "/metrics":
+                principal = _authenticate(self.headers.get("Authorization", ""), token, clients)
+                if principal is None:
+                    self._respond(401, {"error": "unauthorized"})
+                    return
+                self._respond_text(
+                    200, metrics.prometheus(store.storage_size_bytes(), server.active_requests),
+                    "text/plain; version=0.0.4; charset=utf-8",
+                )
             else:
                 self._respond(404, {"error": "not found"})
 
         def do_POST(self) -> None:
+            self._request_started = time.monotonic()
             principal = _authenticate(self.headers.get("Authorization", ""), token, clients)
             rate_key = principal["id"] if principal else f"unauthenticated:{self.client_address[0]}"
-            allowed, retry_after = rate_limiter.allow(rate_key)
+            try:
+                allowed, retry_after = store.allow_rate_limited_request(rate_key, rate_per_minute)
+            except sqlite3.OperationalError as exc:
+                if "full" in str(exc).lower():
+                    self._respond(507, {"error": "coordination database has reached its storage limit"})
+                else:
+                    self._respond(503, {"error": "coordination database is temporarily busy"}, {"Retry-After": "5"})
+                return
             if not allowed:
                 self._respond(429, {"error": "request rate limit exceeded"}, {"Retry-After": str(retry_after)})
                 return
@@ -507,11 +543,16 @@ def serve_coordination(
             except sqlite3.OperationalError as exc:
                 message = str(exc).lower()
                 if "full" in message:
-                    self._respond(507, {"error": f"coordination database reached its {max_database_bytes}-byte limit"})
+                    detail = (
+                        f"coordination SQLite database reached its {max_database_bytes}-byte limit"
+                        if store.max_database_bytes is not None else "coordination database reported insufficient storage"
+                    )
+                    self._respond(507, {"error": detail})
                 else:
                     self._respond(503, {"error": "coordination database is temporarily busy"}, {"Retry-After": "5"})
 
         def _respond(self, status: int, payload: dict[str, Any], headers: dict[str, str] | None = None) -> None:
+            metrics.observe(status, time.monotonic() - getattr(self, "_request_started", time.monotonic()))
             raw = json.dumps(payload).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
@@ -524,10 +565,23 @@ def serve_coordination(
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
+        def _respond_text(self, status: int, payload: str, content_type: str) -> None:
+            metrics.observe(status, time.monotonic() - getattr(self, "_request_started", time.monotonic()))
+            raw = payload.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            try:
+                self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
         def log_message(self, format: str, *args: Any) -> None:
             return
 
     server = _BoundedThreadingHTTPServer((host, port), Handler, max_concurrent, request_timeout=15.0)
+    metrics = _RequestMetrics()
     if certfile and keyfile:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(certfile, keyfile)
@@ -552,30 +606,64 @@ def serve_coordination(
         stop_maintenance.set()
         maintenance_thread.join(timeout=2)
         server.server_close()
+        if isinstance(store, PostgresBlackboardStore):
+            store.close()
 
 
-class _RequestRateLimiter:
-    def __init__(self, requests_per_minute: int) -> None:
-        self.requests_per_minute = requests_per_minute
-        self._windows: dict[str, deque[float]] = defaultdict(deque)
+class _RequestMetrics:
+    _duration_boundaries = (0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0, 10.0)
+
+    def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._requests: Counter[int] = Counter()
+        self._duration_seconds = 0.0
+        self._duration_count = 0
+        self._duration_buckets: Counter[float] = Counter()
 
-    def allow(self, key: str) -> tuple[bool, int]:
-        now = time.monotonic()
-        cutoff = now - 60.0
+    def observe(self, status: int, duration_seconds: float) -> None:
         with self._lock:
-            window = self._windows[key]
-            while window and window[0] <= cutoff:
-                window.popleft()
-            if len(window) >= self.requests_per_minute:
-                retry_after = max(1, math.ceil(60.0 - (now - window[0])))
-                return False, retry_after
-            window.append(now)
-            if len(self._windows) > 4096:
-                stale = [client for client, timestamps in self._windows.items() if not timestamps or timestamps[-1] <= cutoff]
-                for client in stale:
-                    self._windows.pop(client, None)
-            return True, 0
+            self._requests[status] += 1
+            self._duration_seconds += duration_seconds
+            self._duration_count += 1
+            for boundary in self._duration_boundaries:
+                if duration_seconds <= boundary:
+                    self._duration_buckets[boundary] += 1
+
+    def prometheus(self, database_bytes: int, active_requests: int) -> str:
+        with self._lock:
+            counts = dict(self._requests)
+            duration = self._duration_seconds
+            duration_count = self._duration_count
+            duration_buckets = dict(self._duration_buckets)
+        lines = [
+            "# HELP orch_coordination_requests_total HTTP responses by status.",
+            "# TYPE orch_coordination_requests_total counter",
+        ]
+        lines.extend(
+            f'orch_coordination_requests_total{{status="{status}"}} {count}'
+            for status, count in sorted(counts.items())
+        )
+        lines.extend([
+            "# HELP orch_coordination_request_duration_seconds Request handling latency.",
+            "# TYPE orch_coordination_request_duration_seconds histogram",
+        ])
+        lines.extend(
+            f'orch_coordination_request_duration_seconds_bucket{{le="{boundary:g}"}} {duration_buckets.get(boundary, 0)}'
+            for boundary in self._duration_boundaries
+        )
+        lines.extend([
+            f'orch_coordination_request_duration_seconds_bucket{{le="+Inf"}} {duration_count}',
+            f"orch_coordination_request_duration_seconds_sum {duration:.6f}",
+            f"orch_coordination_request_duration_seconds_count {duration_count}",
+            "# HELP orch_coordination_database_bytes Database size in bytes.",
+            "# TYPE orch_coordination_database_bytes gauge",
+            f"orch_coordination_database_bytes {database_bytes}",
+            "# HELP orch_coordination_active_requests Active HTTP handlers.",
+            "# TYPE orch_coordination_active_requests gauge",
+            f"orch_coordination_active_requests {active_requests}",
+            "",
+        ])
+        return "\n".join(lines)
 
 
 class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
@@ -585,6 +673,8 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
     def __init__(self, server_address: tuple[str, int], handler: Any, max_workers: int, *, request_timeout: float) -> None:
         self._request_slots = threading.BoundedSemaphore(max_workers)
         self._request_timeout = request_timeout
+        self.active_requests = 0
+        self._active_lock = threading.Lock()
         super().__init__(server_address, handler)
 
     def get_request(self) -> tuple[Any, Any]:
@@ -602,9 +692,13 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
                 pass
             self.shutdown_request(request)
             return
+        with self._active_lock:
+            self.active_requests += 1
         try:
             super().process_request(request, client_address)
         except Exception:
+            with self._active_lock:
+                self.active_requests -= 1
             self._request_slots.release()
             raise
 
@@ -612,6 +706,8 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
         try:
             super().process_request_thread(request, client_address)
         finally:
+            with self._active_lock:
+                self.active_requests -= 1
             self._request_slots.release()
 
 
