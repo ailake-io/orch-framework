@@ -182,6 +182,12 @@ def main() -> None:
     workspace_ui = workspace_sub.add_parser("ui", help="Review task status and branch diffs in the workspace TUI")
     workspace_ui.add_argument("--manifest", default="orch-workspace.yaml", help="Workspace manifest path")
     workspace_ui.add_argument("--run-id", required=True, help="12-character workspace run id")
+    workspace_web = workspace_sub.add_parser("web", help="Open a read-only local web dashboard for a workspace run")
+    workspace_web.add_argument("--manifest", default="orch-workspace.yaml", help="Workspace manifest path")
+    workspace_web.add_argument("--run-id", required=True, help="12-character workspace run id")
+    workspace_web.add_argument("--host", default="127.0.0.1", choices=["127.0.0.1", "localhost", "::1"])
+    workspace_web.add_argument("--port", type=int, default=8767, help="Local dashboard port (use 0 to choose a free port)")
+    workspace_web.add_argument("--no-browser", action="store_true", help="Print the URL without opening a browser")
     workspace_recover = workspace_sub.add_parser("recover", help="Reconcile merges interrupted by a process exit")
     workspace_recover.add_argument("--manifest", default="orch-workspace.yaml", help="Workspace manifest path")
     workspace_recover.add_argument("--run-id", required=True, help="12-character workspace run id")
@@ -262,6 +268,16 @@ def main() -> None:
                 except ImportError as exc:
                     raise ValueError("workspace UI requires the optional dependency: python -m pip install 'orch-ai[tui]'") from exc
                 WorkspaceTUI(manifest_path, args.run_id).run()
+            elif args.workspace_command == "web":
+                from orch.workspace_web import serve_workspace_dashboard
+
+                serve_workspace_dashboard(
+                    manifest_path,
+                    args.run_id,
+                    host=args.host,
+                    port=args.port,
+                    open_browser=not args.no_browser,
+                )
             elif args.workspace_command == "recover":
                 for message in recover_workspace_merge(manifest_path, args.run_id, rollback=args.rollback):
                     print(message)

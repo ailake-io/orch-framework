@@ -21,6 +21,7 @@ from orch.workspace import (
     recover_workspace_merge,
     render_workspace_status,
 )
+from orch.workspace_web import _dashboard_payload
 
 
 def git(root: Path, *args: str) -> str:
@@ -317,6 +318,34 @@ def test_workspace_tui_renders_persisted_tasks(tmp_path: Path) -> None:
             assert "Error: Gate failed" in app._selected_details_text
 
     asyncio.run(scenario())
+
+
+def test_workspace_web_payload_shows_progress_without_prompts_or_artifacts(tmp_path: Path) -> None:
+    manifest_path = make_manifest(tmp_path)
+    runner = WorkspaceRunner(manifest_path)
+    runner.run_dir.mkdir(parents=True)
+    state = {
+        "run_id": runner.run_id,
+        "manifest_sha256": hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
+        "repository_paths": {"backend": str((tmp_path / "backend").resolve())},
+        "status": "running",
+        "tasks": {
+            "contract": {
+                "status": "merge_ready", "branch": "orch/contract", "gate_passed": True,
+                "summary": "Contrato criado", "attempts": 1, "artifacts": ["secret.txt"],
+            },
+            "consumer": {"status": "pending", "gate_passed": False},
+        },
+    }
+    runner.state_path.write_text(json.dumps(state), encoding="utf-8")
+
+    payload = _dashboard_payload(manifest_path, runner.run_id)
+    assert payload["status"] == "running"
+    assert payload["tasks"][0]["summary"] == "Contrato criado"
+    assert payload["tasks"][0]["dependencies"] == []
+    assert payload["tasks"][1]["dependencies"] == ["contract"]
+    assert "prompt" not in json.dumps(payload)
+    assert "secret.txt" not in json.dumps(payload)
 
 
 def test_independent_workspace_tasks_run_in_parallel(monkeypatch, tmp_path: Path) -> None:
