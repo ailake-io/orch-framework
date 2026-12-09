@@ -29,6 +29,7 @@ class ProviderConfig(BaseModel):
     binary: str | None = None
     base_url: str | None = None
     routing: str = "throughput"
+    timeout_seconds: float = Field(default=120.0, gt=0)  # per HTTP request; raise for slow local models
     models: dict[str, str] = Field(default_factory=dict)
     fallback_chain: list[str] = Field(default_factory=list)
 
@@ -171,9 +172,11 @@ def sensitive_config_keys(raw: dict[str, Any]) -> list[str]:
     providers = raw.get("providers") or {}
     if isinstance(providers, dict):
         found += [
-            f"providers.{name}.binary"
+            f"providers.{name}.{key}"
             for name, value in providers.items()
-            if isinstance(value, dict) and value.get("binary")
+            if isinstance(value, dict)
+            for key in ("binary", "base_url")
+            if value.get(key)
         ]
     return found
 

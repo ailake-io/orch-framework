@@ -334,6 +334,10 @@ class HybridAgentDriver:
             return False, "docker info returned no server version"
         return True, "Docker daemon is available"
 
+    def _http_timeout(self, provider: str) -> float:
+        prov_cfg = self.config.providers.get(provider)
+        return prov_cfg.timeout_seconds if prov_cfg else 120.0
+
     async def _run_openrouter_api(
         self,
         agent_id: str,
@@ -371,7 +375,7 @@ class HybridAgentDriver:
             dynamic_prompt=dynamic_prompt,
             worktree_path=worktree_path,
             api_key=api_key,
-            url="https://openrouter.ai/api/v1/chat/completions",
+            url=f"{((prov_cfg.base_url if prov_cfg else None) or 'https://openrouter.ai/api/v1').rstrip('/')}/chat/completions",
             headers=headers,
             models=models_list[:3],
             provider_sort=prov_cfg.routing if prov_cfg else "throughput",
@@ -409,7 +413,7 @@ class HybridAgentDriver:
         routed_model = model
         final_text = ""
 
-        async with httpx.AsyncClient(timeout=120.0) as client:
+        async with httpx.AsyncClient(timeout=self._http_timeout(provider)) as client:
             for _ in range(12):
                 payload: dict[str, Any] = {
                     "model": model,
@@ -577,7 +581,7 @@ class HybridAgentDriver:
         files_modified: list[str] = []
         final_text = ""
 
-        async with httpx.AsyncClient(timeout=120.0) as client:
+        async with httpx.AsyncClient(timeout=self._http_timeout("claude")) as client:
             for _ in range(12):
                 payload = {
                     "model": model,
@@ -674,7 +678,7 @@ class HybridAgentDriver:
         files_modified: list[str] = []
         final_text = ""
 
-        async with httpx.AsyncClient(timeout=120.0) as client:
+        async with httpx.AsyncClient(timeout=self._http_timeout("gemini")) as client:
             for _ in range(12):
                 payload = {
                     "systemInstruction": {"parts": [{"text": system_prefix}]},

@@ -227,3 +227,25 @@ def test_codex_json_keeps_only_agent_messages(tmp_path):
     ))
     assert result.output_text == "PINEAPPLE-42"
     assert (result.prompt_tokens, result.completion_tokens) == (10, 4)
+
+
+def test_openrouter_honors_base_url_and_timeout(monkeypatch, tmp_path: Path) -> None:
+    seen: dict[str, Any] = {}
+
+    class Client(FakeClient):
+        async def post(self, url: str, *, json: dict[str, Any], headers: dict[str, str]):
+            seen["url"] = url
+            return FakeResponse({"choices": [{"message": {"content": "ok"}}]})
+
+    def factory(timeout: float):
+        seen["timeout"] = timeout
+        return Client(timeout, [])
+
+    monkeypatch.setattr(drivers_module.httpx, "AsyncClient", factory)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    (tmp_path / "wt").mkdir()
+    config = OrchConfig(providers={"openrouter": ProviderConfig(
+        auth="api_key", base_url="http://localhost:11434/v1/", timeout_seconds=900)})
+    driver = HybridAgentDriver(config, SimpleNamespace(store=BlackboardStore(tmp_path / "s.db")))
+    assert asyncio.run(driver._run_openrouter_api("a", "m", "s", "t", tmp_path / "wt")).success
+    assert seen == {"url": "http://localhost:11434/v1/chat/completions", "timeout": 900}
