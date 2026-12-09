@@ -121,3 +121,18 @@ def test_mcp_http_requires_agent_token_and_json(tmp_path):
         assert server.agent_url("a2") != good
     finally:
         server.stop()
+
+
+def test_repo_map_skips_vendor_dirs_secret_files_and_redacts(tmp_path):
+    from orch.ast_compressor import RepoMapExtractor
+
+    (tmp_path / "node_modules" / "pkg").mkdir(parents=True)
+    (tmp_path / "node_modules" / "pkg" / "index.js").write_text("function vendored() {}\n")
+    (tmp_path / ".env.local.py").write_text("def leak(): pass\n")
+    (tmp_path / "big.py").write_text("def huge(): pass\n" + "#" * 300_000)
+    (tmp_path / "app.js").write_text(
+        'function connect(key = "sk-ant-' + "a" * 30 + '") { return key }\n'
+    )
+    repo_map = RepoMapExtractor().build_repo_map(tmp_path)
+    assert "app.js" in repo_map and "REDACTED" in repo_map
+    assert "vendored" not in repo_map and "leak" not in repo_map and "huge" not in repo_map

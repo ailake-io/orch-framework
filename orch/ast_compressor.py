@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import os
 import re
 from pathlib import Path
 
@@ -42,33 +43,44 @@ class RepoMapExtractor:
         )
         return [f"  {m.group(0).strip()}" for m in sig_re.finditer(source)][:40]
 
+    MAX_FILE_BYTES = 256_000
+    SOURCE_SUFFIXES = {".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".sql"}
+
     def build_repo_map(self, root: Path, max_files: int = 80) -> str:
+        from orch.security import PathJail, SecretRedactor, SecurityViolationError
+
+        jail = PathJail(root)
         sections: list[str] = []
-        count = 0
-        for path in sorted(root.rglob("*")):
-            if count >= max_files:
+        # os.walk with in-place pruning never descends into node_modules/.venv/etc.;
+        # rglob("*") walked and sorted the whole tree before filtering.
+        for parent, dirs, files in os.walk(root):
+            dirs[:] = sorted(d for d in dirs if d not in self.IGNORE_DIRS and not d.startswith("."))
+            for name in sorted(files):
+                path = Path(parent) / name
+                if path.suffix not in self.SOURCE_SUFFIXES or path.is_symlink():
+                    continue
+                try:
+                    jail.resolve_safe(path)  # skips secrets.py-like credential files and blocked dirs
+                    if path.stat().st_size > self.MAX_FILE_BYTES:
+                        continue
+                    content = path.read_text(encoding="utf-8", errors="ignore")
+                except (OSError, SecurityViolationError):
+                    continue
+                sigs = (
+                    self.extract_python_signatures(content)
+                    if path.suffix == ".py"
+                    else self.extract_generic_signatures(content)
+                )
+                if sigs:
+                    sections.append(f"{path.relative_to(root).as_posix()}:\n" + "\n".join(sigs))
+                    if len(sections) >= max_files:
+                        break
+            if len(sections) >= max_files:
                 break
-            if any(part in self.IGNORE_DIRS for part in path.parts) or not path.is_file():
-                continue
-            if path.suffix not in {".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".sql"}:
-                continue
 
-            try:
-                content = path.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
-                continue
-
-            rel = path.relative_to(root).as_posix()
-            if path.suffix == ".py":
-                sigs = self.extract_python_signatures(content)
-            else:
-                sigs = self.extract_generic_signatures(content)
-
-            if sigs:
-                sections.append(f"{rel}:\n" + "\n".join(sigs))
-                count += 1
-
-        return "\n\n".join(sections) if sections else "(empty repository map)"
+        repo_map = "\n\n".join(sections) if sections else "(empty repository map)"
+        # Signatures can embed default values (e.g. api_key="..."); never ship those to providers.
+        return SecretRedactor().redact(repo_map)[0]
 
 
 def truncate_terminal_output(stdout: str, stderr: str, exit_code: int, max_lines: int = 25) -> str:
