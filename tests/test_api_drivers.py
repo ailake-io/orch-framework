@@ -140,3 +140,90 @@ def test_gemini_api_tool_loop_writes_to_worktree(monkeypatch, tmp_path: Path) ->
     assert (worktree / "src/generated.py").read_text(encoding="utf-8") == "VALUE = 3\n"
     assert clients[0].calls[0]["headers"]["x-goog-api-key"] == "test-key"
 
+
+
+def test_cli_prompt_is_sent_on_stdin_not_argv(tmp_path, monkeypatch):
+    import asyncio as _asyncio
+    import sys
+
+    from orch.config import OrchConfig, ProviderConfig
+    from orch.drivers import HybridAgentDriver
+
+    fake = tmp_path / "claude"
+    fake.write_text(
+        f"#!{sys.executable}\nimport json, sys\n"
+        "print(json.dumps({'result': 'argv=' + repr(sys.argv[1:]) + ' stdin=' + sys.stdin.read()}))\n",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    config = OrchConfig(providers={"claude": ProviderConfig(auth="cli_login", binary=str(fake))})
+    driver = HybridAgentDriver(config, mcp_server=None)  # type: ignore[arg-type]
+    result = _asyncio.run(driver._run_cli_headless(
+        "a1", "claude", "cli_login", "m", "SECRET-PROMPT-TEXT", tmp_path, False,
+    ))
+    assert result.success
+    argv_part, stdin_part = result.output_text.split(" stdin=", 1)
+    assert "SECRET-PROMPT-TEXT" not in argv_part
+    assert stdin_part == "SECRET-PROMPT-TEXT"
+
+
+def test_gemini_stream_json_keeps_only_assistant_content(tmp_path):
+    import asyncio as _asyncio
+    import json as _json
+    import sys
+
+    from orch.config import OrchConfig, ProviderConfig
+    from orch.drivers import HybridAgentDriver
+
+    events = [
+        {"type": "init", "model": "m"},
+        {"type": "message", "role": "user", "content": "the prompt"},
+        {"type": "message", "role": "assistant", "content": "PINE", "delta": True},
+        {"type": "message", "role": "assistant", "content": "APPLE", "delta": True},
+        {"type": "result", "status": "success", "stats": {"input_tokens": 3, "output_tokens": 2}},
+    ]
+    fake = tmp_path / "gemini"
+    fake.write_text(
+        f"#!{sys.executable}\nimport sys\nsys.stdin.read()\n"
+        + "".join(f"print({_json.dumps(_json.dumps(e))})\n" for e in events),
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    config = OrchConfig(
+        providers={"gemini": ProviderConfig(auth="cli_login", binary=str(fake))},
+        security={"gemini_cli_sandbox": "disabled"},
+    )
+    result = _asyncio.run(HybridAgentDriver(config, mcp_server=None)._run_cli_headless(  # type: ignore[arg-type]
+        "a1", "gemini", "cli_login", "m", "the prompt", tmp_path, False,
+    ))
+    assert result.output_text == "PINEAPPLE"
+    assert (result.prompt_tokens, result.completion_tokens) == (3, 2)
+
+
+def test_codex_json_keeps_only_agent_messages(tmp_path):
+    import asyncio as _asyncio
+    import json as _json
+    import sys
+
+    from orch.config import OrchConfig, ProviderConfig
+    from orch.drivers import HybridAgentDriver
+
+    events = [
+        {"type": "thread.started", "thread_id": "t"},
+        {"type": "item.completed", "item": {"id": "0", "type": "reasoning", "text": "thinking"}},
+        {"type": "item.completed", "item": {"id": "1", "type": "agent_message", "text": "PINEAPPLE-42"}},
+        {"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 4}},
+    ]
+    fake = tmp_path / "codex"
+    fake.write_text(
+        f"#!{sys.executable}\nimport sys\nsys.stdin.read()\n"
+        + "".join(f"print({_json.dumps(_json.dumps(e))})\n" for e in events),
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    config = OrchConfig(providers={"codex": ProviderConfig(auth="cli_login", binary=str(fake))})
+    result = _asyncio.run(HybridAgentDriver(config, mcp_server=None)._run_cli_headless(  # type: ignore[arg-type]
+        "a1", "codex", "cli_login", "m", "p", tmp_path, False,
+    ))
+    assert result.output_text == "PINEAPPLE-42"
+    assert (result.prompt_tokens, result.completion_tokens) == (10, 4)

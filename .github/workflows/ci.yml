@@ -57,9 +57,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - run: docker build -f deploy/Dockerfile -t orch-ai:ci .
+      - run: docker build -f deploy/Dockerfile --target test -t orch-ai:ci .
       - run: docker run --rm --entrypoint ruff orch-ai:ci check orch tests tools
       - run: docker run --rm --entrypoint pytest orch-ai:ci -q
+      - run: docker build -f deploy/Dockerfile -t orch-ai:runtime .
+      - run: docker run --rm orch-ai:runtime --help
       - run: ORCH_PROMPT="CI config validation" docker compose -f deploy/docker-compose.yml config --quiet
       - name: Validate remote coordination Compose
         run: |

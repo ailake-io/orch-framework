@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 import asyncio
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,7 +29,7 @@ def test_claude_cli_uses_restricted_workspace_tools(monkeypatch, tmp_path: Path)
     class Process:
         returncode = 0
 
-        async def communicate(self):
+        async def communicate(self, input=None):
             return b'{"result":"done"}\n', b""
 
     async def spawn(*args, **kwargs):
@@ -56,7 +57,7 @@ def test_codex_cli_ignores_user_config_and_uses_workspace_sandbox(monkeypatch, t
     class Process:
         returncode = 0
 
-        async def communicate(self):
+        async def communicate(self, input=None):
             return b'{"type":"completed"}\n', b""
 
     async def spawn(*args, **kwargs):
@@ -83,7 +84,7 @@ def test_gemini_auto_mode_uses_docker_sandbox_when_available(monkeypatch, tmp_pa
     class Process:
         returncode = 0
 
-        async def communicate(self):
+        async def communicate(self, input=None):
             return b'{"result":"done"}\n', b""
 
     async def spawn(*args, **kwargs):
@@ -112,7 +113,7 @@ def test_disabled_gemini_sandbox_does_not_probe_docker(monkeypatch, tmp_path: Pa
     class Process:
         returncode = 0
 
-        async def communicate(self):
+        async def communicate(self, input=None):
             return b'{"result":"done"}\n', b""
 
     async def spawn(*args, **kwargs):
@@ -151,7 +152,7 @@ def test_required_gemini_sandbox_fails_closed_when_daemon_is_stopped(monkeypatch
     class Process:
         returncode = 1
 
-        async def communicate(self):
+        async def communicate(self, input=None):
             return b"", b"Cannot connect to the Docker daemon"
 
     async def spawn(*args, **kwargs):
@@ -176,3 +177,41 @@ def test_config_can_pin_all_agents_to_one_provider(monkeypatch, tmp_path: Path) 
     config = load_config(tmp_path)
     assert config.pinned_provider == "openrouter"
 
+
+
+@pytest.mark.real_trust
+def test_untrusted_repo_config_cannot_set_commands(tmp_path, monkeypatch):
+    from orch.config import UntrustedConfigError, load_config, trust_config
+
+    monkeypatch.delenv("ORCH_TRUST_LOCAL_CONFIG", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    cfg = repo / "agents.yaml"
+    cfg.write_text("merge_gate:\n  commands: [[touch, pwned]]\n", encoding="utf-8")
+    with pytest.raises(UntrustedConfigError):
+        load_config(repo)
+    trust_config(cfg)
+    assert load_config(repo).merge_gate.commands == [["touch", "pwned"]]
+    cfg.write_text("merge_gate:\n  commands: [[rm, x]]\n", encoding="utf-8")
+    with pytest.raises(UntrustedConfigError):
+        load_config(repo)
+    cfg.write_text("deployment:\n  worktree_pool_size: 2\n", encoding="utf-8")
+    assert load_config(repo).deployment.worktree_pool_size == 2
+
+
+def test_local_config_deep_merges_over_global(tmp_path, monkeypatch):
+    from orch.config import load_config
+
+    home = tmp_path / "home"
+    (home / ".orch").mkdir(parents=True)
+    (home / ".orch" / "config.yaml").write_text(
+        "security:\n  blocked_commands: [dangerous]\n  redact_secrets: true\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("HOME", str(home))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "agents.yaml").write_text("security:\n  require_merge_gate: false\n", encoding="utf-8")
+    config = load_config(repo)
+    assert config.security.blocked_commands == ["dangerous"]
+    assert config.security.require_merge_gate is False

@@ -32,7 +32,15 @@ fi
 if [[ -n "$database_url" ]]; then
   command -v pg_dump >/dev/null || { echo "pg_dump is required for PostgreSQL backups" >&2; exit 1; }
   output="$backup_dir/coordination-$timestamp.dump"
+  # Keep the password out of pg_dump's argv (visible to other users via ps): pass it via PGPASSWORD.
+  if [[ "$database_url" =~ ^(postgres(ql)?://)([^:@/]+):([^@]*)@(.*)$ ]]; then
+    encoded_password="${BASH_REMATCH[4]}"
+    PGPASSWORD="$(printf '%b' "${encoded_password//%/\\x}")"
+    export PGPASSWORD
+    database_url="${BASH_REMATCH[1]}${BASH_REMATCH[3]}@${BASH_REMATCH[5]}"
+  fi
   pg_dump --format=custom --no-owner --no-acl --file="$output" "$database_url"
+  unset PGPASSWORD
   command -v pg_restore >/dev/null || { echo "pg_restore is required to validate the archive" >&2; exit 1; }
   pg_restore --list "$output" >/dev/null
 else

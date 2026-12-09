@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hmac
 import json
 import re
+import secrets
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -23,10 +25,26 @@ class SharedMCPServer:
         self.repo_mapper = RepoMapExtractor()
         self._server: ThreadingHTTPServer | None = None
         self._thread: Thread | None = None
+        # Per-agent capability tokens: only the holder of a worktree's token can act as that agent.
+        self._tokens: dict[str, str] = {}
 
     @property
     def url(self) -> str:
         return f"http://{self.host}:{self.port}/mcp"
+
+    def agent_url(self, agent_id: str) -> str:
+        """Endpoint URL carrying a secret token bound to ``agent_id``."""
+        token = next((t for t, owner in self._tokens.items() if owner == agent_id), None)
+        if token is None:
+            token = secrets.token_urlsafe(32)
+            self._tokens[token] = agent_id
+        return f"{self.url}/{token}"
+
+    def agent_for_token(self, token: str) -> str | None:
+        for candidate, agent_id in self._tokens.items():
+            if hmac.compare_digest(candidate, token):
+                return agent_id
+        return None
 
     def dispatch_tool(self, agent_id: str, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
         if tool_name == "acquire_lock":
@@ -108,7 +126,27 @@ class SharedMCPServer:
             def log_message(self, format: str, *args: Any) -> None:
                 return
 
+            def _reject(self, status: int, message: str) -> None:
+                self.send_error(status, message)
+
             def do_POST(self) -> None:
+                # Block browser CSRF / DNS rebinding: loopback Host only, JSON only, no cross-site Origin.
+                host_header = self.headers.get("Host", "").lower()
+                hostname = host_header.split("]", 1)[0] + "]" if host_header.startswith("[") else host_header.rsplit(":", 1)[0]
+                if hostname not in {"127.0.0.1", "localhost", "[::1]", parent.host.lower()}:
+                    self._reject(403, "Forbidden host")
+                    return
+                if self.headers.get("Origin"):
+                    self._reject(403, "Cross-origin requests are not allowed")
+                    return
+                if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
+                    self._reject(415, "Content-Type must be application/json")
+                    return
+                prefix = "/mcp/"
+                agent_id = parent.agent_for_token(self.path[len(prefix):]) if self.path.startswith(prefix) else None
+                if agent_id is None:
+                    self._reject(401, "Missing or invalid agent token")
+                    return
                 try:
                     length = int(self.headers.get("Content-Length", "0"))
                     if length < 0 or length > 1_048_576:
@@ -121,7 +159,6 @@ class SharedMCPServer:
                 except (ValueError, UnicodeDecodeError):
                     self.send_error(400, "Malformed JSON request")
                     return
-                agent_id = self.headers.get("X-Agent-ID", body.get("agent_id", "unknown"))
                 method = body.get("method", "")
 
                 if method == "tools/list":

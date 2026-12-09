@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import shutil
 from pathlib import Path
@@ -42,7 +44,8 @@ class RoutingPolicy(BaseModel):
     triage_router: RoleTarget = Field(
         default_factory=lambda: RoleTarget(provider="gemini", tier="fast")
     )
-    overflow_to_openrouter: bool = True
+    # Opt-in: on a CLI 429 the task (prompt + repo map) is sent to a third party, OpenRouter.
+    overflow_to_openrouter: bool = False
     roles: dict[str, RoleTarget] = Field(default_factory=dict)
 
 
@@ -74,6 +77,11 @@ class MergeGateConfig(BaseModel):
 
     commands: list[list[str]] = Field(default_factory=list)
     timeout_seconds: int = Field(default=600, ge=1, le=7200)
+    # Agent-written code (conftest.py, package scripts) runs during the gate. A throwaway HOME keeps
+    # ~/.ssh, ~/.aws and CLI login tokens out of reach of $HOME-relative lookups.
+    isolate_home: bool = True
+    # Strongest option: run each command in this image with no network and only the worktree mounted.
+    container_image: str | None = None
 
 
 class OrchConfig(BaseModel):
@@ -145,15 +153,85 @@ def detect_environment() -> dict[str, dict[str, Any]]:
     return status
 
 
+class UntrustedConfigError(ValueError):
+    """Repository agents.yaml requests command execution settings that the user has not approved."""
+
+
+def _trust_store_path() -> Path:
+    return Path.home() / ".orch" / "trusted.json"
+
+
+def _config_digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def sensitive_config_keys(raw: dict[str, Any]) -> list[str]:
+    """Settings in a repository config that execute commands or relax the sandbox."""
+    found = [key for key in ("merge_gate", "security") if raw.get(key)]
+    providers = raw.get("providers") or {}
+    if isinstance(providers, dict):
+        found += [
+            f"providers.{name}.binary"
+            for name, value in providers.items()
+            if isinstance(value, dict) and value.get("binary")
+        ]
+    return found
+
+
+def is_config_trusted(path: Path) -> bool:
+    if os.getenv("ORCH_TRUST_LOCAL_CONFIG", "").strip() == "1":
+        return True
+    try:
+        trusted = json.loads(_trust_store_path().read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    return isinstance(trusted, dict) and trusted.get(str(path.resolve())) == _config_digest(path)
+
+
+def trust_config(path: Path) -> None:
+    """Record the current content hash of a repository config as approved by the user."""
+    store = _trust_store_path()
+    store.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    try:
+        trusted = json.loads(store.read_text(encoding="utf-8"))
+        if not isinstance(trusted, dict):
+            trusted = {}
+    except (OSError, json.JSONDecodeError):
+        trusted = {}
+    trusted[str(path.resolve())] = _config_digest(path)
+    temporary = store.with_suffix(".tmp")
+    temporary.write_text(json.dumps(trusted, indent=2) + "\n", encoding="utf-8")
+    temporary.chmod(0o600)
+    temporary.replace(store)
+
+
+def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(base.get(key), dict):
+            _deep_merge(base[key], value)
+        else:
+            base[key] = value
+    return base
+
+
 def load_config(repo_root: Path) -> OrchConfig:
     local_cfg = repo_root / "agents.yaml"
     global_cfg = Path.home() / ".orch" / "config.yaml"
     raw: dict[str, Any] = {}
 
     if global_cfg.exists():
-        raw.update(yaml.safe_load(global_cfg.read_text(encoding="utf-8")) or {})
+        _deep_merge(raw, yaml.safe_load(global_cfg.read_text(encoding="utf-8")) or {})
     if local_cfg.exists():
-        raw.update(yaml.safe_load(local_cfg.read_text(encoding="utf-8")) or {})
+        local_raw = yaml.safe_load(local_cfg.read_text(encoding="utf-8")) or {}
+        sensitive = sensitive_config_keys(local_raw) if isinstance(local_raw, dict) else []
+        if sensitive and not is_config_trusted(local_cfg):
+            # A cloned repository must not be able to run commands just because orch was started in it.
+            raise UntrustedConfigError(
+                f"{local_cfg} sets {', '.join(sensitive)}, which can execute commands on this machine. "
+                f"Review the file, then run 'orch trust' in {repo_root} (re-run after every change)."
+            )
+        # Deep merge: a local `security:` block overrides single keys, not the whole global block.
+        _deep_merge(raw, local_raw)
 
     config = build_default_config() if not raw else OrchConfig.model_validate(raw)
     forced_auth = os.getenv("ORCH_FORCE_API_AUTH", "").strip()
@@ -223,7 +301,7 @@ def build_default_config() -> OrchConfig:
         },
         routing_policy=RoutingPolicy(
             triage_router=RoleTarget(provider="gemini", tier="fast"),
-            overflow_to_openrouter=True,
+            overflow_to_openrouter=False,
             roles={
                 "architect_and_backend": RoleTarget(
                     provider="claude",

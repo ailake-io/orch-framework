@@ -16,7 +16,11 @@ orch init
 
 Para usar somente o CLI headless, sem instalar Textual, use `pip install -e ".[dev]"`. A dependência da TUI é opcional (`pip install -e ".[tui,dev]"`).
 
-Configure em `agents.yaml` os provedores que pretende usar e as respectivas credenciais no ambiente. `orch doctor` mostra CLIs e variáveis de API detectadas. O projeto precisa ter ao menos um commit Git antes de executar tarefas, pois cada agente recebe um worktree baseado nesse commit.
+Configure em `agents.yaml` os provedores que pretende usar e as respectivas credenciais no ambiente. `orch doctor` mostra CLIs e variáveis de API detectadas.
+
+Um `agents.yaml` do repositório que define `merge_gate`, `security` ou `providers.*.binary` pode executar comandos na sua máquina; por isso só é aceito depois de aprovado com `orch trust` (o hash do arquivo fica em `~/.orch/trusted.json` e qualquer alteração exige nova aprovação). `orch init` aprova automaticamente o arquivo que ele próprio cria. Em ambientes descartáveis (CI, container com seu próprio checkout) use `ORCH_TRUST_LOCAL_CONFIG=1`.
+
+O projeto precisa ter ao menos um commit Git antes de executar tarefas, pois cada agente recebe um worktree baseado nesse commit.
 
 ## Executar uma tarefa
 
@@ -87,7 +91,7 @@ Em cada cliente, configure `ORCH_COORDINATION_URL` com a URL HTTPS e um token pr
 }
 ```
 
-Use `repo:*` ou `workspace:*` para permitir todos os namespaces daquele tipo; `*` permite todos. As permissões disponíveis são `leases`, `blackboard` e `workspace`. Gere um token diferente para cada cliente, calcule seu hash com `printf %s "$TOKEN" | sha256sum` e proteja o arquivo ACL (`chmod 600`). O namespace separa dados e a ACL autoriza acesso; não distribua o token administrativo do servidor. As operações remotas incluem leases de worktree/capacidade/arquivo, eventos do Blackboard, estado de workspace com revisão CAS e artefatos de até 128 KiB. O histórico de modelos permanece local a cada clone. O serviço usa SQLite por padrão, mas aceita PostgreSQL via `ORCH_COORDINATION_DATABASE_URL` e o extra `postgres`. Ele expira dados após 90 dias, aceita até 250.000 eventos e 256 runs por namespace, limita cada estado a 512 KiB e os artefatos a 512 arquivos/64 MiB por run; o SQLite tem teto global de 5 GiB. O rate limit de 600 req/min é compartilhado pelo banco e o servidor aceita 64 requisições simultâneas por processo. `/readyz` verifica o banco e `/metrics` fornece métricas Prometheus autenticadas. Os padrões podem ser ajustados no ambiente do serviço. Sem certificados, o servidor recusa binds fora de loopback, a menos que `--trusted-proxy` esteja habilitado atrás de um proxy HTTPS privado. O guia de deploy cobre PostgreSQL, backup/restauração, rotação de tokens e medição de capacidade (`tools/coordination_load_test.py`). Para encerrar o serviço em primeiro plano, use `Ctrl+C`.
+Use `repo:*` ou `workspace:*` para permitir todos os namespaces daquele tipo; `*` permite todos. As permissões disponíveis são `leases`, `blackboard` e `workspace`. Gere um token diferente para cada cliente, calcule seu hash com `printf %s "$TOKEN" | sha256sum` e proteja o arquivo ACL (`chmod 600`). O namespace separa dados e a ACL autoriza acesso; não distribua o token administrativo do servidor. As operações remotas incluem leases de worktree/capacidade/arquivo, eventos do Blackboard, estado de workspace com revisão CAS e artefatos de até 128 KiB. O histórico de modelos permanece local a cada clone. O serviço usa SQLite por padrão, mas aceita PostgreSQL via `ORCH_COORDINATION_DATABASE_URL` e o extra `postgres`. Ele expira dados após 90 dias, aceita até 250.000 eventos e 256 runs por namespace, limita cada estado a 512 KiB e os artefatos a 512 arquivos/64 MiB por run; o SQLite tem teto global de 5 GiB. O rate limit de 600 req/min fica em memória do processo com SQLite e é compartilhado entre réplicas pelo banco com PostgreSQL (`/readyz` também é limitado) e o servidor aceita 64 requisições simultâneas por processo. `/readyz` verifica o banco e `/metrics` fornece métricas Prometheus autenticadas. Os padrões podem ser ajustados no ambiente do serviço. Sem certificados, o servidor recusa binds fora de loopback, a menos que `--trusted-proxy` esteja habilitado atrás de um proxy HTTPS privado. O guia de deploy cobre PostgreSQL, backup/restauração, rotação de tokens e medição de capacidade (`tools/coordination_load_test.py`). Para encerrar o serviço em primeiro plano, use `Ctrl+C`.
 
 Para inspecionar worktrees antigos, rode `orch clean` (somente prévia). `orch clean --apply` remove apenas branches `ai/*` já integradas e worktrees limpos sem lease ativo; mudanças pendentes ou arquivos de configuração runtime alterados são mantidos.
 
@@ -141,7 +145,7 @@ merge_gate:
   timeout_seconds: 600
 ```
 
-Os comandos configurados devem ser confiáveis, pois são executados sobre o código do worktree. `security.require_merge_gate: true` bloqueia integração quando uma verificação falha ou não há comandos configurados.
+Os comandos configurados devem ser confiáveis, pois executam código escrito pelo agente (por exemplo `conftest.py` ou scripts do `package.json`). Por padrão o gate roda com um `HOME` temporário (`merge_gate.isolate_home: true`), o que tira do alcance `~/.ssh`, `~/.aws` e tokens das CLIs referenciados via `$HOME`; caminhos absolutos ainda são legíveis pelo seu usuário. Para isolamento real defina `merge_gate.container_image` (ex.: `python:3.12-slim`): cada comando roda via `docker run --network=none` só com o worktree montado. A imagem precisa já conter as dependências do projeto. `security.require_merge_gate: true` bloqueia integração quando uma verificação falha ou não há comandos configurados.
 
 ## Docker
 

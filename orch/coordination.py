@@ -9,6 +9,7 @@ import ipaddress
 import json
 import logging
 import os
+import random
 import re
 import sqlite3
 import subprocess
@@ -106,31 +107,28 @@ class RemoteLeaseCoordinator:
             max_connections=32, max_keepalive_connections=16, keepalive_expiry=30.0
         ))
 
-    async def _request(self, action: str, **payload: Any) -> dict[str, Any]:
-        return await asyncio.to_thread(self._request_sync, f"/v1/leases/{action}", **payload)
-
-    async def acquire(self, key: str, owner: str, intent: str, ttl_seconds: int) -> tuple[bool, str]:
-        result = await self._request("acquire", key=key, owner=owner, intent=intent, ttl_seconds=ttl_seconds)
+    def acquire_sync(self, key: str, owner: str, intent: str, ttl_seconds: int) -> tuple[bool, str]:
+        result = self._request_sync("/v1/leases/acquire", key=key, owner=owner, intent=intent, ttl_seconds=ttl_seconds)
         return bool(result["acquired"]), str(result["message"])
 
+    def renew_sync(self, key: str, owner: str, ttl_seconds: int) -> bool:
+        return bool(self._request_sync("/v1/leases/renew", key=key, owner=owner, ttl_seconds=ttl_seconds)["renewed"])
+
+    def release_sync(self, key: str, owner: str) -> None:
+        self._request_sync("/v1/leases/release", key=key, owner=owner)
+
+    async def acquire(self, key: str, owner: str, intent: str, ttl_seconds: int) -> tuple[bool, str]:
+        return await asyncio.to_thread(self.acquire_sync, key, owner, intent, ttl_seconds)
+
     async def renew(self, key: str, owner: str, ttl_seconds: int) -> bool:
-        result = await self._request("renew", key=key, owner=owner, ttl_seconds=ttl_seconds)
-        return bool(result["renewed"])
+        return await asyncio.to_thread(self.renew_sync, key, owner, ttl_seconds)
 
     async def release(self, key: str, owner: str) -> None:
-        await self._request("release", key=key, owner=owner)
+        await asyncio.to_thread(self.release_sync, key, owner)
 
-    async def acquire_file_lock(self, namespace: str, path: str, owner: str, intent: str, ttl_seconds: int) -> tuple[bool, str]:
-        key = f"{namespace}:file:{hashlib.sha256(path.encode()).hexdigest()}"
-        return await self.acquire(key, owner, intent, ttl_seconds)
-
-    async def renew_file_lock(self, namespace: str, path: str, owner: str, ttl_seconds: int) -> bool:
-        key = f"{namespace}:file:{hashlib.sha256(path.encode()).hexdigest()}"
-        return await self.renew(key, owner, ttl_seconds)
-
-    async def release_file_lock(self, namespace: str, path: str, owner: str) -> None:
-        key = f"{namespace}:file:{hashlib.sha256(path.encode()).hexdigest()}"
-        await self.release(key, owner)
+    @staticmethod
+    def file_lock_key(namespace: str, path: str) -> str:
+        return f"{namespace}:file:{hashlib.sha256(path.encode()).hexdigest()}"
 
     def blackboard_publish(self, namespace: str, agent_id: str, provider: str, model: str,
                            event_type: str, payload: dict[str, Any], contract_key: str | None = None) -> int:
@@ -231,8 +229,8 @@ class CoordinatedBlackboard:
     def acquire_lock(self, file_path: str, agent_id: str, intent: str, ttl_seconds: int = 120) -> tuple[bool, str]:
         owner = f"{agent_id}:{uuid.uuid4().hex}"
         if isinstance(self.coordinator, RemoteLeaseCoordinator):
-            acquired, message = _run_coro_sync(
-                self.coordinator.acquire_file_lock(self.namespace, file_path, owner, intent, ttl_seconds)
+            acquired, message = self.coordinator.acquire_sync(
+                self.coordinator.file_lock_key(self.namespace, file_path), owner, intent, ttl_seconds
             )
         else:
             acquired, message = self.local_store.acquire_lock(
@@ -247,7 +245,7 @@ class CoordinatedBlackboard:
         if owner is None:
             return
         if isinstance(self.coordinator, RemoteLeaseCoordinator):
-            _run_coro_sync(self.coordinator.release_file_lock(self.namespace, file_path, owner))
+            self.coordinator.release_sync(self.coordinator.file_lock_key(self.namespace, file_path), owner)
         else:
             self.local_store.release_lock(f"{self.namespace}:file:{file_path}", owner)
 
@@ -256,8 +254,8 @@ class CoordinatedBlackboard:
         if owner is None:
             return False
         if isinstance(self.coordinator, RemoteLeaseCoordinator):
-            return _run_coro_sync(
-                self.coordinator.renew_file_lock(self.namespace, file_path, owner, ttl_seconds)
+            return self.coordinator.renew_sync(
+                self.coordinator.file_lock_key(self.namespace, file_path), owner, ttl_seconds
             )
         return self.local_store.renew_lock(f"{self.namespace}:file:{file_path}", owner, ttl_seconds)
 
@@ -276,17 +274,6 @@ class CoordinatedBlackboard:
         return self.coordinator.blackboard_events(self.namespace, last_seen_id, exclude_agent)
 
 
-def _run_coro_sync(coro: Any) -> Any:
-    import concurrent.futures
-
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(coro)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, coro).result()
-
-
 async def acquire_capacity_slot(
     coordinator: LocalLeaseCoordinator | RemoteLeaseCoordinator,
     namespace: str,
@@ -298,12 +285,17 @@ async def acquire_capacity_slot(
 ) -> str:
     """Wait for a process-shared execution slot scoped to a repository."""
     keys = [f"{namespace}:capacity-slot:{index}" for index in range(max(1, capacity))]
+    delay = retry_seconds
     while True:
-        for key in keys:
+        # Start at a random slot so waiters spread across keys instead of all hammering slot 0.
+        offset = random.randrange(len(keys))
+        for key in keys[offset:] + keys[:offset]:
             acquired, _message = await coordinator.acquire(key, owner, "execution_capacity", ttl_seconds)
             if acquired:
                 return key
-        await asyncio.sleep(retry_seconds)
+        # Exponential backoff with jitter: N waiters x N slots of polling otherwise floods the service.
+        await asyncio.sleep(delay * random.uniform(0.5, 1.5))
+        delay = min(delay * 2, 5.0)
 
 
 def lease_coordinator(repo_root: Path) -> LocalLeaseCoordinator | RemoteLeaseCoordinator:
@@ -356,12 +348,24 @@ def serve_coordination(
         "ORCH_COORDINATION_MAX_ARTIFACT_BYTES_PER_RUN", 64 * 1024 * 1024, 128 * 1024, 10 * 1024**3
     )
     store.prune_coordination_data(retention_days)
+    # SQLite serves one host, so an in-memory limiter avoids a BEGIN IMMEDIATE write (which
+    # serializes every request) per call. PostgreSQL may back several replicas: keep it shared.
+    allow_request = (
+        store.allow_rate_limited_request if isinstance(store, PostgresBlackboardStore)
+        else _MemoryRateLimiter().allow
+    )
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
         def do_GET(self) -> None:
             self._request_started = time.monotonic()
+            if self.path == "/readyz":
+                # readyz touches the database; throttle it like other unauthenticated traffic.
+                allowed, retry_after = allow_request(f"probe:{self.client_address[0]}", rate_per_minute)
+                if not allowed:
+                    self._respond(429, {"error": "request rate limit exceeded"}, {"Retry-After": str(retry_after)})
+                    return
             if self.path == "/healthz":
                 self._respond(200, {"status": "ok"})
             elif self.path == "/readyz":
@@ -388,7 +392,7 @@ def serve_coordination(
             principal = _authenticate(self.headers.get("Authorization", ""), token, clients)
             rate_key = principal["id"] if principal else f"unauthenticated:{self.client_address[0]}"
             try:
-                allowed, retry_after = store.allow_rate_limited_request(rate_key, rate_per_minute)
+                allowed, retry_after = allow_request(rate_key, rate_per_minute)
             except sqlite3.OperationalError as exc:
                 if "full" in str(exc).lower():
                     self._respond(507, {"error": "coordination database has reached its storage limit"})
@@ -585,7 +589,10 @@ def serve_coordination(
     if certfile and keyfile:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(certfile, keyfile)
-        server.socket = context.wrap_socket(server.socket, server_side=True)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        # Handshake later in the worker thread (after the per-connection timeout is set): a
+        # handshake inside accept() would let one silent client block the whole accept loop.
+        server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
     print(f"Orch coordination service listening on {host}:{server.server_port}")
     stop_maintenance = threading.Event()
 
@@ -608,6 +615,28 @@ def serve_coordination(
         server.server_close()
         if isinstance(store, PostgresBlackboardStore):
             store.close()
+
+
+class _MemoryRateLimiter:
+    """Fixed one-minute window per principal, same semantics as the database limiter."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._windows: dict[str, tuple[int, int]] = {}
+
+    def allow(self, principal: str, requests_per_minute: int) -> tuple[bool, int]:
+        now = time.time()
+        window_start = int(now // 60) * 60
+        with self._lock:
+            if len(self._windows) > 100_000:  # drop stale windows so random keys cannot grow memory
+                self._windows = {k: v for k, v in self._windows.items() if v[0] == window_start}
+            start, count = self._windows.get(principal, (window_start, 0))
+            if start != window_start:
+                count = 0
+            if count >= requests_per_minute:
+                return False, max(1, window_start + 60 - int(now))
+            self._windows[principal] = (window_start, count + 1)
+            return True, 0
 
 
 class _RequestMetrics:
@@ -701,6 +730,11 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
                 self.active_requests -= 1
             self._request_slots.release()
             raise
+
+    def finish_request(self, request: Any, client_address: Any) -> None:
+        if isinstance(request, ssl.SSLSocket):
+            request.do_handshake()
+        super().finish_request(request, client_address)
 
     def process_request_thread(self, request: Any, client_address: Any) -> None:
         try:

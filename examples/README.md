@@ -59,7 +59,7 @@ python examples/05_coordination_leases.py
 ### MCP, mapa de código e saída
 
 - `SharedMCPServer.dispatch_tool(agent_id, tool_name, args)` despacha diretamente uma das ferramentas locais: `acquire_lock`, `release_lock`, `publish_contract`, `get_delta_events`, `get_repo_map` ou `safe_write_file`. A escrita segura exige que exista um worktree válido do agente em `.orch/worktrees/<agent_id>`.
-- `SharedMCPServer.start_background()` inicia o endpoint HTTP local; `url` informa a URL `/mcp`; `stop()` encerra o servidor. Em uso normal, `OrchestratorEngine.start_services()` e `stop_services()` cuidam desse ciclo.
+- `SharedMCPServer.start_background()` inicia o endpoint HTTP local; `url` informa a URL base `/mcp` e `agent_url(agent_id)` retorna `/mcp/<token>` com token secreto por agente (obrigatório nas requisições HTTP, junto com `Content-Type: application/json`); `stop()` encerra o servidor. Em uso normal, `OrchestratorEngine.start_services()` e `stop_services()` cuidam desse ciclo.
 - `RepoMapExtractor.extract_python_signatures(source)` extrai assinaturas de classes/funções Python. `build_repo_map(root, max_files)` faz isso para arquivos suportados do repositório e ignora diretórios de build, ambientes virtuais e metadados.
 - `truncate_terminal_output(stdout, stderr, exit_code)` mantém um resumo curto em sucesso e preserva contexto de erro em falhas.
 

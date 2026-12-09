@@ -164,7 +164,7 @@ class HybridAgentDriver:
 
         if provider == "claude":
             cmd = [
-                "claude", "-p", prompt, "--model", model, "--output-format", "stream-json",
+                "claude", "-p", "--model", model, "--output-format", "stream-json", "--verbose",
                 "--permission-mode", "acceptEdits", "--tools", "Read,Edit,Write,Glob,Grep",
                 "--disallowedTools", "mcp__*", "--restricted", "--strict-mcp-config",
             ]
@@ -176,7 +176,16 @@ class HybridAgentDriver:
                 env["ANTHROPIC_API_KEY"] = ""
                 env["ANTHROPIC_DEFAULT_SONNET_MODEL"] = model
         elif provider == "gemini":
-            cmd = ["gemini", "-p", prompt, "-m", model, "--output-format", "stream-json", "--approval-mode", "auto_edit"]
+            # Gemini CLI's API-key / Vertex auth reads these; the sanitized env would drop them.
+            for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_CLOUD_PROJECT",
+                         "GOOGLE_CLOUD_PROJECT_ID", "GOOGLE_APPLICATION_CREDENTIALS"):
+                if os.getenv(name):
+                    env[name] = os.environ[name]
+            # Gemini appends -p to stdin; the full prompt arrives on stdin.
+            cmd = ["gemini", "-p", "Follow the instructions above.", "-m", model, "--output-format", "stream-json", "--approval-mode", "auto_edit",
+                # Gemini downgrades auto_edit to "default" in untrusted folders, which headless runs
+                # cannot answer. The worktree is created by orch, so trust it for this session only.
+                "--skip-trust"]
             sandbox_mode = self.config.security.gemini_cli_sandbox
             docker_available, docker_reason = (
                 await self._docker_sandbox_available()
@@ -197,8 +206,9 @@ class HybridAgentDriver:
                 cmd.append("--sandbox")
         elif provider == "codex":
             cmd = [
-                "codex", "exec", prompt, "-m", model, "--json", "--sandbox", "workspace-write",
-                "--ask-for-approval", "on-request", "--ignore-user-config", "--ephemeral",
+                "codex", "exec", "-", "-m", model, "--json", "--sandbox", "workspace-write",
+                # `codex exec` is non-interactive and rejects --ask-for-approval.
+                "--ignore-user-config", "--ephemeral",
             ]
             if auth_mode == "openrouter_cli" and or_key:
                 env["OPENAI_BASE_URL"] = "https://openrouter.ai/api/v1"
@@ -226,11 +236,13 @@ class HybridAgentDriver:
             *cmd,
             cwd=str(worktree_path),
             env=env,
+            # Prompt goes over stdin: argv is visible to other users via `ps` and is capped by ARG_MAX.
+            stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
         try:
-            out_bytes, err_bytes = await asyncio.wait_for(proc.communicate(), timeout=900)
+            out_bytes, err_bytes = await asyncio.wait_for(proc.communicate(prompt.encode("utf-8")), timeout=900)
         except asyncio.TimeoutError:
             proc.kill()
             await proc.communicate()
@@ -250,6 +262,7 @@ class HybridAgentDriver:
         collected_text: list[str] = []
         prompt_tokens = 0
         completion_tokens = 0
+        previous_delta = False
 
         for line in stdout.splitlines():
             line = line.strip()
@@ -257,7 +270,20 @@ class HybridAgentDriver:
                 continue
             try:
                 evt = json.loads(line)
-                if "result" in evt and isinstance(evt["result"], str):
+                if evt.get("type") == "message":
+                    # Gemini stream-json: echoes the user turn too, so keep only assistant content.
+                    if evt.get("role") == "assistant" and isinstance(evt.get("content"), str):
+                        if evt.get("delta") and previous_delta and collected_text:
+                            collected_text[-1] += evt["content"]  # streamed chunks of one reply
+                        else:
+                            collected_text.append(evt["content"])
+                        previous_delta = bool(evt.get("delta"))
+                elif evt.get("type") == "item.completed":
+                    # Codex --json: the reply is an agent_message item; skip reasoning/tool items.
+                    item = evt.get("item") or {}
+                    if item.get("type") == "agent_message" and isinstance(item.get("text"), str):
+                        collected_text.append(item["text"])
+                elif "result" in evt and isinstance(evt["result"], str):
                     collected_text.append(evt["result"])
                 elif "message" in evt and isinstance(evt["message"], str):
                     collected_text.append(evt["message"])
@@ -442,7 +468,7 @@ class HybridAgentDriver:
                         arguments = json.loads(function.get("arguments") or "{}")
                     except json.JSONDecodeError:
                         arguments = {}
-                    result = workspace.invoke(function.get("name", ""), arguments)
+                    result = await asyncio.to_thread(workspace.invoke, function.get("name", ""), arguments)
                     if function.get("name") == "write_file" and result.get("ok"):
                         files_modified.append(result["path"])
                     messages.append(
@@ -589,7 +615,7 @@ class HybridAgentDriver:
                 messages.append({"role": "assistant", "content": content_blocks})
                 results = []
                 for call in calls:
-                    result = workspace.invoke(call.get("name", ""), call.get("input") or {})
+                    result = await asyncio.to_thread(workspace.invoke, call.get("name", ""), call.get("input") or {})
                     if call.get("name") == "write_file" and result.get("ok"):
                         files_modified.append(result["path"])
                     results.append(
@@ -697,7 +723,7 @@ class HybridAgentDriver:
                 responses = []
                 for call in calls:
                     name = call.get("name", "")
-                    result = workspace.invoke(name, call.get("args") or {})
+                    result = await asyncio.to_thread(workspace.invoke, name, call.get("args") or {})
                     if name == "write_file" and result.get("ok"):
                         files_modified.append(result["path"])
                     responses.append({"functionResponse": {"name": name, "response": result}})

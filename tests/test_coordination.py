@@ -262,3 +262,61 @@ def test_remote_coordination_service_authenticates_and_serializes_leases(tmp_pat
             await process.wait()
 
     asyncio.run(scenario())
+
+
+def test_silent_tls_client_does_not_block_other_clients(tmp_path, monkeypatch) -> None:
+    import shutil
+    import socket
+    import ssl as _ssl
+    import subprocess as _subprocess
+    import threading as _threading
+    import time as _time
+
+    import httpx as _httpx
+
+    if shutil.which("openssl") is None:
+        pytest.skip("openssl CLI is required to create a test certificate")
+    cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+    _subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=localhost",
+         "-keyout", str(key), "-out", str(cert)],
+        check=True, capture_output=True,
+    )
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    monkeypatch.setenv("ORCH_COORDINATION_TOKEN", "t" * 40)
+    monkeypatch.setenv("ORCH_COORDINATION_DB", str(tmp_path / "c.db"))
+    _threading.Thread(
+        target=serve_coordination,
+        kwargs={"host": "127.0.0.1", "port": port, "certfile": str(cert), "keyfile": str(key)},
+        daemon=True,
+    ).start()
+    deadline = _time.monotonic() + 10
+    while True:
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=1).close()
+            break
+        except OSError:
+            if _time.monotonic() > deadline:
+                raise
+            _time.sleep(0.05)
+
+    silent = socket.create_connection(("127.0.0.1", port))  # never starts the TLS handshake
+    try:
+        context = _ssl.create_default_context(cafile=str(cert))
+        response = _httpx.get(f"https://localhost:{port}/healthz", verify=context, timeout=3.0)
+        assert response.status_code == 200
+    finally:
+        silent.close()
+
+
+def test_memory_rate_limiter_matches_window_semantics() -> None:
+    from orch.coordination import _MemoryRateLimiter
+
+    limiter = _MemoryRateLimiter()
+    assert limiter.allow("a", 2) == (True, 0)
+    assert limiter.allow("a", 2) == (True, 0)
+    allowed, retry_after = limiter.allow("a", 2)
+    assert not allowed and 1 <= retry_after <= 60
+    assert limiter.allow("b", 2) == (True, 0)
