@@ -128,7 +128,7 @@ Os drivers normalizam respostas em `DriverResult`. O código atual usa processos
 | --- | --- | --- |
 | **Claude** | `claude -p`, ferramentas de arquivo e modo restrito | Anthropic Messages API; também pode rotear via OpenRouter conforme autenticação |
 | **Gemini** | `gemini -p`, `auto_edit`; sandbox Docker obrigatório por padrão, configurável | Google `generateContent` via HTTP |
-| **Codex/OpenAI** | `codex exec`, `workspace-write`, aprovação `on-request`, config do usuário ignorada | OpenAI Chat Completions via HTTP |
+| **Codex/OpenAI** | `codex exec`, `workspace-write`, não interativo, config do usuário ignorada | OpenAI Chat Completions via HTTP |
 | **OpenRouter** | Não há CLI própria; o driver usa a API compatível com OpenAI | Chat Completions, ordenação do provedor e até três modelos da cadeia de fallback configurada |
 
 Quando configurado, o driver escala uma execução malsucedida para `escalate_to`; erros de rate limit no caminho CLI podem transbordar para OpenRouter se houver chave. Isso não equivale a replanejamento automático da tarefa.
@@ -191,7 +191,7 @@ merge_gate:
 
 1. **Path-Jail nas ferramentas de API:** As ferramentas de leitura e escrita validam caminhos dentro do worktree e bloqueiam metadados Git/Orch e arquivos de credenciais. O modo API não recebe ferramenta de shell.
 2. **Secret Redactor:** Conteúdo lido pelas ferramentas de API passa pelo redator antes de ser enviado ao provedor. Eventos e resumos do histórico também são redigidos. Isso não substitui um sandbox do sistema operacional.
-3. **Permissões das CLIs:** Claude recebe ferramentas de arquivo e `--restricted` (Claude Code v2.1.248 ou posterior), que restringe ferramentas integradas ao diretório de trabalho, mas não é um sandbox do sistema operacional; Gemini usa `auto_edit` e sandbox Docker obrigatório por padrão; Codex usa `workspace-write`, aprovação `on-request` e ignora config do usuário. `security.gemini_cli_sandbox` também aceita `auto` e `disabled`.
+3. **Permissões das CLIs:** Claude recebe ferramentas de arquivo e `--restricted` (Claude Code v2.1.248 ou posterior), que restringe ferramentas integradas ao diretório de trabalho, mas não é um sandbox do sistema operacional; Gemini usa `auto_edit` e sandbox Docker obrigatório por padrão; Codex usa `codex exec` não interativo com `workspace-write` e ignora config do usuário. `security.gemini_cli_sandbox` também aceita `auto` e `disabled`.
 4. **Isolamento de Credenciais por Subprocesso:** Processos CLI e comandos do Merge Gate recebem ambiente reduzido. As ferramentas de API recebem apenas as chaves necessárias ao provedor chamado.
 5. **Coordenação Remota:** O serviço de leases exige token de ao menos 32 caracteres, valida chaves de repositório e limita TTL a 30–3600 segundos. Hosts remotos devem usar HTTPS; binds fora de loopback sem TLS são recusados.
 6. **Limite do MCP atual:** O endpoint MCP local não autentica chamadas. O bind padrão é loopback; não configure host acessível publicamente sem adicionar uma camada de autenticação e transporte seguro.
