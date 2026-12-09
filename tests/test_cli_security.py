@@ -102,6 +102,8 @@ def test_gemini_auto_mode_uses_docker_sandbox_when_available(monkeypatch, tmp_pa
 
     assert result.success
     assert "--sandbox" in captured["args"]
+    args = list(captured["args"])
+    assert args[args.index("--extensions") + 1] == "none"
     env = captured["kwargs"]["env"]
     assert "OPENAI_API_KEY" not in env
     assert "ANTHROPIC_API_KEY" not in env
