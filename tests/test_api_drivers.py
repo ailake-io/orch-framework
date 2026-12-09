@@ -249,3 +249,32 @@ def test_openrouter_honors_base_url_and_timeout(monkeypatch, tmp_path: Path) -> 
     driver = HybridAgentDriver(config, SimpleNamespace(store=BlackboardStore(tmp_path / "s.db")))
     assert asyncio.run(driver._run_openrouter_api("a", "m", "s", "t", tmp_path / "wt")).success
     assert seen == {"url": "http://localhost:11434/v1/chat/completions", "timeout": 900}
+
+
+def test_cli_failure_reports_error_not_prompt_echo(tmp_path):
+    import asyncio as _asyncio
+    import json as _json
+    import sys
+
+    events = [
+        {"type": "init", "model": "m"},
+        {"type": "message", "role": "user", "content": "SECRET PROMPT ECHO"},
+        {"type": "result", "status": "error", "error": {"message": "Quota exceeded"}},
+    ]
+    fake = tmp_path / "gemini"
+    fake.write_text(
+        f"#!{sys.executable}\nimport sys\nsys.stdin.read()\n"
+        + "".join(f"print({_json.dumps(_json.dumps(e))})\n" for e in events)
+        + "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    config = OrchConfig(
+        providers={"gemini": ProviderConfig(auth="cli_login", binary=str(fake))},
+        security={"gemini_cli_sandbox": "disabled"},
+    )
+    result = _asyncio.run(HybridAgentDriver(config, mcp_server=None)._run_cli_headless(  # type: ignore[arg-type]
+        "a1", "gemini", "cli_login", "m", "p", tmp_path, False,
+    ))
+    assert not result.success
+    assert result.output_text == "Quota exceeded"

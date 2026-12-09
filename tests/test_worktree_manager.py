@@ -245,3 +245,16 @@ def test_merge_gate_isolates_home_and_supports_container(tmp_path):
     assert argv[:3] == ["docker", "run", "--rm"]
     assert "--network=none" in argv and f"{tmp_path}:/workspace" in argv
     assert argv[-3:] == ["python:3.12-slim", "pytest", "-q"]
+
+
+def test_normalize_whitespace_fixes_text_and_skips_binary(tmp_path):
+    from orch.worktree_manager import _normalize_whitespace
+
+    text = tmp_path / "a.py"
+    text.write_text("x = 1  \n\n\n", encoding="utf-8")
+    assert _normalize_whitespace(text)
+    assert text.read_text(encoding="utf-8") == "x = 1\n"
+    assert not _normalize_whitespace(text)
+    binary = tmp_path / "b.bin"
+    binary.write_bytes(b"\0 \n\n")
+    assert not _normalize_whitespace(binary)

@@ -400,6 +400,14 @@ class WorktreeManager:
         )
         if code != 0:
             raise RuntimeError(f"Unable to stage agent changes: {err}")
+        # Models often leave trailing whitespace or extra blank lines at EOF; `git diff --check` in the
+        # Merge Gate rejects them, which would cost a whole paid fix turn. Normalize deterministically.
+        _, changed, _ = await self._git(
+            "diff", "--cached", "--name-only", "--diff-filter=AM", "-z", cwd=slot.path, env=env
+        )
+        fixed = [name for name in changed.split("\0") if name and _normalize_whitespace(slot.path / name)]
+        if fixed:
+            await self._git("add", "--", *fixed, cwd=slot.path, env=env)
         code, _, err = await self._git("diff", "--cached", "--quiet", cwd=slot.path, env=env)
         if code == 0:
             return "no_changes"
@@ -535,3 +543,26 @@ class WorktreeManager:
             await self._git("merge", "--abort")
             return False, err or out
         return True, out or f"Merged {branch} into {base_branch}"
+
+
+def _normalize_whitespace(path: Path) -> bool:
+    """Strip trailing whitespace and extra EOF blank lines from a text file; True if it changed.
+
+    ponytail: rewrites the whole file, so pre-existing trailing spaces on untouched lines also go.
+    """
+    if path.is_symlink() or not path.is_file():
+        return False
+    data = path.read_bytes()
+    if b"\0" in data or b"\r" in data:
+        return False  # binary or CRLF file: leave as is
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    lines = [line.rstrip(" \t") for line in text.split("\n")]
+    normalized = "\n".join(lines).rstrip("\n")
+    normalized = normalized + "\n" if normalized else ""
+    if normalized == text:
+        return False
+    path.write_text(normalized, encoding="utf-8")
+    return True

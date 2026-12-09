@@ -127,7 +127,11 @@ class OrchestratorEngine:
             f"RULES:\n"
             f"1. Work strictly inside your isolated Git Worktree.\n"
             f"2. Use available file tools to inspect and edit the worktree.\n"
-            f"3. Never read or output secrets or credentials.\n\n"
+            f"3. Never read or output secrets or credentials.\n"
+            f"4. You cannot run shell commands. After your turn the operator runs these Merge Gate checks; "
+            f"your changes must pass them: git diff --check (no trailing whitespace or blank lines at EOF)"
+            + "".join(f"; {' '.join(cmd)}" for cmd in self.config.merge_gate.commands)
+            + ".\n\n"
             f"=== REPOSITORY AST MAP ===\n{repo_map}"
         )
 
