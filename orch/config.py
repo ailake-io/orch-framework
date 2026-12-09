@@ -269,8 +269,8 @@ def build_default_config() -> OrchConfig:
                 auth=gemini_auth,
                 binary="gemini",
                 models={
-                    "fast": "gemini-2.5-flash-lite",
-                    "balanced": "gemini-2.5-flash",
+                    "fast": "gemini-3.5-flash-lite",
+                    "balanced": "gemini-3.5-flash",
                     "long_context": "gemini-2.5-pro",
                 },
             ),
