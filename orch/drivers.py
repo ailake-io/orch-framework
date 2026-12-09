@@ -185,7 +185,10 @@ class HybridAgentDriver:
             cmd = ["gemini", "-p", "Follow the instructions above.", "-m", model, "--output-format", "stream-json", "--approval-mode", "auto_edit",
                 # Gemini downgrades auto_edit to "default" in untrusted folders, which headless runs
                 # cannot answer. The worktree is created by orch, so trust it for this session only.
-                "--skip-trust"]
+                "--skip-trust",
+                # User extensions add ~4k tokens per request and inject personal instructions/hooks
+                # into agent runs; agents get only orch's prompt and tools.
+                "--extensions", "none"]
             sandbox_mode = self.config.security.gemini_cli_sandbox
             docker_available, docker_reason = (
                 await self._docker_sandbox_available()
