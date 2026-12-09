@@ -283,6 +283,10 @@ class HybridAgentDriver:
                     item = evt.get("item") or {}
                     if item.get("type") == "agent_message" and isinstance(item.get("text"), str):
                         collected_text.append(item["text"])
+                elif evt.get("error"):
+                    # CLI error events (e.g. Gemini quota/API errors) carry the real failure reason.
+                    err = evt["error"]
+                    collected_text.append(str(err.get("message", err) if isinstance(err, dict) else err))
                 elif "result" in evt and isinstance(evt["result"], str):
                     collected_text.append(evt["result"])
                 elif "message" in evt and isinstance(evt["message"], str):
@@ -295,7 +299,8 @@ class HybridAgentDriver:
             except json.JSONDecodeError:
                 collected_text.append(line)
 
-        final_text = "\n".join(collected_text).strip() or stdout.strip() or stderr.strip()
+        # Never fall back to raw stdout first: stream-json echoes the whole prompt, which hides the error.
+        final_text = "\n".join(collected_text).strip() or stderr.strip()[-2000:] or stdout.strip()[-2000:]
         return DriverResult(
             agent_id=agent_id,
             provider=provider,
