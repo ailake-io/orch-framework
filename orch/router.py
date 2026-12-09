@@ -431,7 +431,7 @@ class OrchestratorEngine:
             requested_model=model,
             routed_model=model,
             task_id=node.task_id,
-            mcp_url=self.mcp.url,
+            mcp_url=self.mcp.agent_url(node.agent_id),
             resume_existing=continue_session or node.resume_worktree,
             base_branch=base_branch,
         )
