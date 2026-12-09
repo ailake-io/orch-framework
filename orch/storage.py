@@ -4,6 +4,7 @@ import asyncio
 from contextlib import contextmanager
 import json
 import sqlite3
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -62,22 +63,31 @@ class BlackboardStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.redactor = redactor or SecretRedactor()
         self._subscribers: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]] = []
+        self._local = threading.local()
+        self._max_pages: int | None = None
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
+        # One connection per thread, configured once: opening a connection and re-running the
+        # PRAGMAs (including the WAL switch) on every call dominated small lease/event operations.
+        conn = getattr(self._local, "conn", None)
+        if conn is not None:
+            return conn
         conn = sqlite3.connect(self.db_path, timeout=10.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA busy_timeout=5000;")
         if self.max_database_bytes is not None:
-            page_size = int(conn.execute("PRAGMA page_size").fetchone()[0])
-            max_pages = max(1, self.max_database_bytes // page_size)
-            conn.execute(f"PRAGMA max_page_count={max_pages}")
+            if self._max_pages is None:
+                page_size = int(conn.execute("PRAGMA page_size").fetchone()[0])
+                self._max_pages = max(1, self.max_database_bytes // page_size)
+            conn.execute(f"PRAGMA max_page_count={self._max_pages}")
+        self._local.conn = conn
         return conn
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")  # persistent per database file
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS blackboard_events (
