@@ -1,20 +1,27 @@
-FROM python:3.12-slim
+FROM python:3.12-slim AS base
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    git curl ca-certificates && rm -rf /var/lib/apt/lists/*
-
+    git ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN groupadd --gid 1000 orch && useradd --uid 1000 --gid 1000 --create-home --shell /usr/sbin/nologin orch \
+    && mkdir -p /var/lib/orch /workspace && chown orch:orch /var/lib/orch /workspace
 WORKDIR /workspace
+
+# Test image (CI only): source tree, tests and dev tools. Build with --target test.
+FROM base AS test
 COPY pyproject.toml README.md agents.yaml ./
 COPY orch ./orch
 COPY tests ./tests
 COPY tools ./tools
-
-RUN pip install --no-cache-dir -e ".[dev,postgres]"
-RUN groupadd --gid 1000 orch && useradd --uid 1000 --gid 1000 --create-home --shell /usr/sbin/nologin orch \
-    && mkdir -p /var/lib/orch \
-    && chown -R orch:orch /workspace /var/lib/orch
-
+RUN pip install --no-cache-dir -e ".[dev,postgres]" && chown -R orch:orch /workspace
 USER orch
+ENTRYPOINT ["orch"]
 
+# Runtime image (default): installed package only, no tests, dev tools or editable source.
+FROM base AS runtime
+COPY pyproject.toml README.md /tmp/orch-src/
+COPY orch /tmp/orch-src/orch
+COPY tools /opt/orch/tools
+RUN pip install --no-cache-dir "/tmp/orch-src[postgres]" && rm -rf /tmp/orch-src
+USER orch
 ENTRYPOINT ["orch"]
 CMD ["run", "--headless"]
