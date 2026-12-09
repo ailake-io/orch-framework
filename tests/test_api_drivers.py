@@ -198,3 +198,32 @@ def test_gemini_stream_json_keeps_only_assistant_content(tmp_path):
     ))
     assert result.output_text == "PINEAPPLE"
     assert (result.prompt_tokens, result.completion_tokens) == (3, 2)
+
+
+def test_codex_json_keeps_only_agent_messages(tmp_path):
+    import asyncio as _asyncio
+    import json as _json
+    import sys
+
+    from orch.config import OrchConfig, ProviderConfig
+    from orch.drivers import HybridAgentDriver
+
+    events = [
+        {"type": "thread.started", "thread_id": "t"},
+        {"type": "item.completed", "item": {"id": "0", "type": "reasoning", "text": "thinking"}},
+        {"type": "item.completed", "item": {"id": "1", "type": "agent_message", "text": "PINEAPPLE-42"}},
+        {"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 4}},
+    ]
+    fake = tmp_path / "codex"
+    fake.write_text(
+        f"#!{sys.executable}\nimport sys\nsys.stdin.read()\n"
+        + "".join(f"print({_json.dumps(_json.dumps(e))})\n" for e in events),
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    config = OrchConfig(providers={"codex": ProviderConfig(auth="cli_login", binary=str(fake))})
+    result = _asyncio.run(HybridAgentDriver(config, mcp_server=None)._run_cli_headless(  # type: ignore[arg-type]
+        "a1", "codex", "cli_login", "m", "p", tmp_path, False,
+    ))
+    assert result.output_text == "PINEAPPLE-42"
+    assert (result.prompt_tokens, result.completion_tokens) == (10, 4)

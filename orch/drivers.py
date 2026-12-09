@@ -278,6 +278,11 @@ class HybridAgentDriver:
                         else:
                             collected_text.append(evt["content"])
                         previous_delta = bool(evt.get("delta"))
+                elif evt.get("type") == "item.completed":
+                    # Codex --json: the reply is an agent_message item; skip reasoning/tool items.
+                    item = evt.get("item") or {}
+                    if item.get("type") == "agent_message" and isinstance(item.get("text"), str):
+                        collected_text.append(item["text"])
                 elif "result" in evt and isinstance(evt["result"], str):
                     collected_text.append(evt["result"])
                 elif "message" in evt and isinstance(evt["message"], str):
