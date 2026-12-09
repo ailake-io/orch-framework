@@ -585,7 +585,10 @@ def serve_coordination(
     if certfile and keyfile:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(certfile, keyfile)
-        server.socket = context.wrap_socket(server.socket, server_side=True)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        # Handshake later in the worker thread (after the per-connection timeout is set): a
+        # handshake inside accept() would let one silent client block the whole accept loop.
+        server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
     print(f"Orch coordination service listening on {host}:{server.server_port}")
     stop_maintenance = threading.Event()
 
@@ -701,6 +704,11 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
                 self.active_requests -= 1
             self._request_slots.release()
             raise
+
+    def finish_request(self, request: Any, client_address: Any) -> None:
+        if isinstance(request, ssl.SSLSocket):
+            request.do_handshake()
+        super().finish_request(request, client_address)
 
     def process_request_thread(self, request: Any, client_address: Any) -> None:
         try:
