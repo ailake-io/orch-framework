@@ -140,3 +140,27 @@ def test_persisted_rate_limit_is_shared_between_store_instances(tmp_path: Path) 
 
     assert not allowed
     assert retry_after > 0
+
+
+def test_namespace_event_quota_uses_counter_and_recounts_after_prune(tmp_path) -> None:
+    import time as _time
+
+    import pytest as _pytest
+
+    from orch.storage import BlackboardStore, CoordinationQuotaExceeded
+
+    store = BlackboardStore(tmp_path / "q.db")
+    ns = "repo:" + "a" * 24
+
+    def publish():
+        return store.publish_event("a", "p", "m", "e", {}, coordination_namespace=ns, max_namespace_events=2)
+
+    publish()
+    publish()
+    with _pytest.raises(CoordinationQuotaExceeded):
+        publish()
+    with store._connect() as conn:
+        assert conn.execute("SELECT event_count FROM blackboard_namespace_counts").fetchone()[0] == 2
+        conn.execute("UPDATE blackboard_events SET ts=?", (_time.time() - 10 * 86400,))
+    store.prune_coordination_data(1)
+    publish()  # counter is rebuilt from the remaining (zero) events

@@ -159,6 +159,11 @@ class BlackboardStore:
                     request_count INTEGER NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS blackboard_namespace_counts (
+                    namespace TEXT PRIMARY KEY,
+                    event_count INTEGER NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_bb_agent ON blackboard_events(agent_id);
                 CREATE INDEX IF NOT EXISTS idx_bb_ts ON blackboard_events(ts);
                 CREATE INDEX IF NOT EXISTS idx_hist_model ON model_history(provider, routed_model);
@@ -228,10 +233,23 @@ class BlackboardStore:
             if coordination_namespace is not None and max_namespace_events is not None:
                 conn.execute("BEGIN IMMEDIATE")
                 self._serialize_key(conn, f"blackboard:{coordination_namespace}")
-                count = conn.execute(
-                    "SELECT COUNT(*) FROM blackboard_events WHERE coordination_namespace=?",
+                # Running counter instead of COUNT(*) per publish (O(events) under the write lock).
+                # A missing row is backfilled once; pruning clears the rows so they are recounted.
+                row = conn.execute(
+                    "SELECT event_count FROM blackboard_namespace_counts WHERE namespace=?",
                     (coordination_namespace,),
-                ).fetchone()[0]
+                ).fetchone()
+                if row is None:
+                    count = conn.execute(
+                        "SELECT COUNT(*) FROM blackboard_events WHERE coordination_namespace=?",
+                        (coordination_namespace,),
+                    ).fetchone()[0]
+                    conn.execute(
+                        "INSERT INTO blackboard_namespace_counts(namespace, event_count) VALUES (?, ?)",
+                        (coordination_namespace, int(count)),
+                    )
+                else:
+                    count = row[0]
                 if count >= max_namespace_events:
                     conn.execute("ROLLBACK")
                     raise CoordinationQuotaExceeded(
@@ -248,6 +266,10 @@ class BlackboardStore:
             )
             event_id = int(cur.lastrowid)
             if coordination_namespace is not None and max_namespace_events is not None:
+                conn.execute(
+                    "UPDATE blackboard_namespace_counts SET event_count = event_count + 1 WHERE namespace=?",
+                    (coordination_namespace,),
+                )
                 conn.execute("COMMIT")
 
         event_dict = {
@@ -447,6 +469,7 @@ class BlackboardStore:
             )
             states = state_delete.rowcount
             events = conn.execute("DELETE FROM blackboard_events WHERE ts < ?", (cutoff,)).rowcount
+            conn.execute("DELETE FROM blackboard_namespace_counts")
             locks = conn.execute("DELETE FROM file_locks WHERE lease_expires_at <= ?", (time.time(),)).rowcount
             conn.execute("DELETE FROM coordination_rate_limits WHERE window_start < ?", (int(time.time() // 60) * 60 - 3600,))
             conn.execute("COMMIT")
@@ -754,6 +777,9 @@ class PostgresBlackboardStore(BlackboardStore):
             CREATE INDEX IF NOT EXISTS idx_workspace_state_updated ON shared_workspace_state(updated_at);
             CREATE TABLE IF NOT EXISTS coordination_rate_limits (
                 principal TEXT PRIMARY KEY, window_start BIGINT NOT NULL, request_count INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS blackboard_namespace_counts (
+                namespace TEXT PRIMARY KEY, event_count BIGINT NOT NULL
             );
         """
         with self._connect() as conn:
