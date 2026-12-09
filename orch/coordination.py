@@ -9,6 +9,7 @@ import ipaddress
 import json
 import logging
 import os
+import random
 import re
 import sqlite3
 import subprocess
@@ -284,12 +285,17 @@ async def acquire_capacity_slot(
 ) -> str:
     """Wait for a process-shared execution slot scoped to a repository."""
     keys = [f"{namespace}:capacity-slot:{index}" for index in range(max(1, capacity))]
+    delay = retry_seconds
     while True:
-        for key in keys:
+        # Start at a random slot so waiters spread across keys instead of all hammering slot 0.
+        offset = random.randrange(len(keys))
+        for key in keys[offset:] + keys[:offset]:
             acquired, _message = await coordinator.acquire(key, owner, "execution_capacity", ttl_seconds)
             if acquired:
                 return key
-        await asyncio.sleep(retry_seconds)
+        # Exponential backoff with jitter: N waiters x N slots of polling otherwise floods the service.
+        await asyncio.sleep(delay * random.uniform(0.5, 1.5))
+        delay = min(delay * 2, 5.0)
 
 
 def lease_coordinator(repo_root: Path) -> LocalLeaseCoordinator | RemoteLeaseCoordinator:

@@ -447,7 +447,7 @@ class WorkspaceRunner:
                         capacity_key = candidate
                         break
                 if capacity_key is None:
-                    continue
+                    break  # every slot is taken; retrying for the remaining tasks only adds requests
                 claim_key = f"{self.workspace_namespace}:task:{self.run_id}:{task.id}"
                 acquired, _ = await self.coordinator.acquire(claim_key, owner, "workspace_task", 120)
                 if not acquired:
