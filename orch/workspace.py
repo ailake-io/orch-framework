@@ -215,19 +215,22 @@ class WorkspaceRunner:
         self._remote_revision: int | None = None
         self._last_persisted_state: dict[str, Any] | None = None
         self.worker_id = uuid.uuid4().hex
+        # Computed once: the distributed loop refreshes ~1/s and each namespace costs git subprocesses.
+        self._manifest_sha256 = hashlib.sha256(self.manifest_path.read_bytes()).hexdigest()
+        self._repository_paths = {
+            repository_id: str(self.manifest.repository_path(self.manifest_path, repository_id))
+            for repository_id in self.manifest.repositories
+        }
+        self._repository_namespaces = {
+            repository_id: repository_namespace(Path(path)) for repository_id, path in self._repository_paths.items()
+        }
         self._state: dict[str, Any] = {
             "version": 1,
             "run_id": self.run_id,
             "manifest": str(self.manifest_path),
-            "manifest_sha256": hashlib.sha256(self.manifest_path.read_bytes()).hexdigest(),
-            "repository_paths": {
-                repository_id: str(self.manifest.repository_path(self.manifest_path, repository_id))
-                for repository_id in self.manifest.repositories
-            },
-            "repository_namespaces": {
-                repository_id: repository_namespace(self.manifest.repository_path(self.manifest_path, repository_id))
-                for repository_id in self.manifest.repositories
-            },
+            "manifest_sha256": self._manifest_sha256,
+            "repository_paths": dict(self._repository_paths),
+            "repository_namespaces": dict(self._repository_namespaces),
             "status": "running",
             "started_at": _now(),
             "finished_at": None,
@@ -540,28 +543,17 @@ class WorkspaceRunner:
             raise RuntimeError(f"remote workspace run '{self.run_id}' disappeared")
         self._remote_revision, shared = remote
         self._state = shared
-        self._state["repository_paths"] = {
-            key: str(self.manifest.repository_path(self.manifest_path, key))
-            for key in self.manifest.repositories
-        }
-        self._state["repository_namespaces"] = {
-            key: repository_namespace(self.manifest.repository_path(self.manifest_path, key))
-            for key in self.manifest.repositories
-        }
+        self._state["repository_paths"] = dict(self._repository_paths)
+        self._state["repository_namespaces"] = dict(self._repository_namespaces)
         self._validate_shared_state()
         self._last_persisted_state = copy.deepcopy(self._state)
         self._write_local_state()
 
     def _validate_shared_state(self) -> None:
-        current_hash = hashlib.sha256(self.manifest_path.read_bytes()).hexdigest()
-        local_namespaces = {
-            key: repository_namespace(self.manifest.repository_path(self.manifest_path, key))
-            for key in self.manifest.repositories
-        }
         if (
             self._state.get("run_id") != self.run_id
-            or self._state.get("manifest_sha256") != current_hash
-            or self._state.get("repository_namespaces") != local_namespaces
+            or self._state.get("manifest_sha256") != self._manifest_sha256
+            or self._state.get("repository_namespaces") != self._repository_namespaces
             or set(self._state.get("tasks", {})) != {task.id for task in self.manifest.tasks}
         ):
             raise ValueError("remote workspace run does not match this manifest or its repository origins")
