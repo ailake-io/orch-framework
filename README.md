@@ -145,7 +145,7 @@ merge_gate:
   timeout_seconds: 600
 ```
 
-Os comandos configurados devem ser confiáveis, pois são executados sobre o código do worktree. `security.require_merge_gate: true` bloqueia integração quando uma verificação falha ou não há comandos configurados.
+Os comandos configurados devem ser confiáveis, pois executam código escrito pelo agente (por exemplo `conftest.py` ou scripts do `package.json`). Por padrão o gate roda com um `HOME` temporário (`merge_gate.isolate_home: true`), o que tira do alcance `~/.ssh`, `~/.aws` e tokens das CLIs referenciados via `$HOME`; caminhos absolutos ainda são legíveis pelo seu usuário. Para isolamento real defina `merge_gate.container_image` (ex.: `python:3.12-slim`): cada comando roda via `docker run --network=none` só com o worktree montado. A imagem precisa já conter as dependências do projeto. `security.require_merge_gate: true` bloqueia integração quando uma verificação falha ou não há comandos configurados.
 
 ## Docker
 

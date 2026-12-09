@@ -225,3 +225,23 @@ def test_cleanup_preserves_modified_runtime_config(tmp_path: Path) -> None:
     assert slot.path.exists()
     assert "/custom" in config_path.read_text(encoding="utf-8")
 
+
+
+def test_merge_gate_isolates_home_and_supports_container(tmp_path):
+    from pathlib import Path as _Path
+
+    from orch.config import MergeGateConfig
+    from orch.worktree_manager import WorktreeManager
+
+    manager = WorktreeManager(tmp_path, merge_gate=MergeGateConfig(commands=[["pytest"]]))
+    argv, env = manager._gate_invocation(["pytest"], tmp_path, "/tmp/gate-home")
+    assert argv == ["pytest"]
+    assert env["HOME"] == "/tmp/gate-home"
+    assert env["XDG_CONFIG_HOME"].startswith("/tmp/gate-home")
+    assert env["HOME"] != str(_Path.home())
+
+    manager.merge_gate.container_image = "python:3.12-slim"
+    argv, _env = manager._gate_invocation(["pytest", "-q"], tmp_path, "/tmp/gate-home")
+    assert argv[:3] == ["docker", "run", "--rm"]
+    assert "--network=none" in argv and f"{tmp_path}:/workspace" in argv
+    assert argv[-3:] == ["python:3.12-slim", "pytest", "-q"]

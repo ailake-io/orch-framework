@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import re
+import tempfile
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -455,6 +457,31 @@ class WorktreeManager:
             return False, "No merge-gate commands configured; set merge_gate.commands in agents.yaml"
 
         results: list[str] = ["git diff --check: passed"]
+        with tempfile.TemporaryDirectory(prefix="orch-gate-home-") as gate_home:
+            return await self._run_gate_commands(worktree, gate_home, results)
+
+    def _gate_invocation(self, command: list[str], worktree: Path, gate_home: str) -> tuple[list[str], dict[str, str]]:
+        extra = {"GIT_AUTHOR_NAME": "orch-merge-gate", "GIT_COMMITTER_NAME": "orch-merge-gate"}
+        image = self.merge_gate.container_image
+        if image:
+            user = f"{os.getuid()}:{os.getgid()}" if hasattr(os, "getuid") else "1000:1000"
+            wrapped = [
+                "docker", "run", "--rm", "--network=none", "--user", user,
+                "--cap-drop=ALL", "--security-opt=no-new-privileges",
+                "-e", "HOME=/tmp", "-v", f"{worktree}:/workspace", "-w", "/workspace",
+                image, *command,
+            ]
+            return wrapped, sanitized_process_environment(extra)
+        env = sanitized_process_environment(extra)
+        if self.merge_gate.isolate_home:
+            env.update({
+                "HOME": gate_home,
+                "XDG_CONFIG_HOME": os.path.join(gate_home, ".config"),
+                "XDG_CACHE_HOME": os.path.join(gate_home, ".cache"),
+            })
+        return command, env
+
+    async def _run_gate_commands(self, worktree: Path, gate_home: str, results: list[str]) -> tuple[bool, str]:
         for command in self.merge_gate.commands:
             if not command or any(not isinstance(part, str) or not part for part in command):
                 return False, "Each merge-gate command must be a non-empty argument list"
@@ -463,12 +490,11 @@ class WorktreeManager:
             except PermissionError as exc:
                 return False, str(exc)
             try:
+                argv, gate_env = self._gate_invocation(command, worktree, gate_home)
                 proc = await asyncio.create_subprocess_exec(
-                    *command,
+                    *argv,
                     cwd=str(worktree),
-                    env=sanitized_process_environment(
-                        {"GIT_AUTHOR_NAME": "orch-merge-gate", "GIT_COMMITTER_NAME": "orch-merge-gate"}
-                    ),
+                    env=gate_env,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                 )

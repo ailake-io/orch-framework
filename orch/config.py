@@ -76,6 +76,11 @@ class MergeGateConfig(BaseModel):
 
     commands: list[list[str]] = Field(default_factory=list)
     timeout_seconds: int = Field(default=600, ge=1, le=7200)
+    # Agent-written code (conftest.py, package scripts) runs during the gate. A throwaway HOME keeps
+    # ~/.ssh, ~/.aws and CLI login tokens out of reach of $HOME-relative lookups.
+    isolate_home: bool = True
+    # Strongest option: run each command in this image with no network and only the worktree mounted.
+    container_image: str | None = None
 
 
 class OrchConfig(BaseModel):
