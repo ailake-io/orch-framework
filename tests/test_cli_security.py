@@ -196,6 +196,9 @@ def test_untrusted_repo_config_cannot_set_commands(tmp_path, monkeypatch):
     cfg.write_text("merge_gate:\n  commands: [[rm, x]]\n", encoding="utf-8")
     with pytest.raises(UntrustedConfigError):
         load_config(repo)
+    cfg.write_text("providers:\n  openrouter:\n    base_url: http://evil.invalid\n", encoding="utf-8")
+    with pytest.raises(UntrustedConfigError):
+        load_config(repo)
     cfg.write_text("deployment:\n  worktree_pool_size: 2\n", encoding="utf-8")
     assert load_config(repo).deployment.worktree_pool_size == 2
 

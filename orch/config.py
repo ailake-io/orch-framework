@@ -29,6 +29,7 @@ class ProviderConfig(BaseModel):
     binary: str | None = None
     base_url: str | None = None
     routing: str = "throughput"
+    timeout_seconds: float = Field(default=120.0, gt=0)  # per HTTP request; raise for slow local models
     models: dict[str, str] = Field(default_factory=dict)
     fallback_chain: list[str] = Field(default_factory=list)
 
@@ -77,6 +78,8 @@ class MergeGateConfig(BaseModel):
 
     commands: list[list[str]] = Field(default_factory=list)
     timeout_seconds: int = Field(default=600, ge=1, le=7200)
+    # On failure the agent gets the gate output and this many extra turns to fix its branch.
+    max_fix_attempts: int = Field(default=2, ge=0, le=10)
     # Agent-written code (conftest.py, package scripts) runs during the gate. A throwaway HOME keeps
     # ~/.ssh, ~/.aws and CLI login tokens out of reach of $HOME-relative lookups.
     isolate_home: bool = True
@@ -171,9 +174,11 @@ def sensitive_config_keys(raw: dict[str, Any]) -> list[str]:
     providers = raw.get("providers") or {}
     if isinstance(providers, dict):
         found += [
-            f"providers.{name}.binary"
+            f"providers.{name}.{key}"
             for name, value in providers.items()
-            if isinstance(value, dict) and value.get("binary")
+            if isinstance(value, dict)
+            for key in ("binary", "base_url")
+            if value.get(key)
         ]
     return found
 
