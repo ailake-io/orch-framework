@@ -29,7 +29,7 @@ def test_claude_cli_uses_restricted_workspace_tools(monkeypatch, tmp_path: Path)
     class Process:
         returncode = 0
 
-        async def communicate(self):
+        async def communicate(self, input=None):
             return b'{"result":"done"}\n', b""
 
     async def spawn(*args, **kwargs):
@@ -57,7 +57,7 @@ def test_codex_cli_ignores_user_config_and_uses_workspace_sandbox(monkeypatch, t
     class Process:
         returncode = 0
 
-        async def communicate(self):
+        async def communicate(self, input=None):
             return b'{"type":"completed"}\n', b""
 
     async def spawn(*args, **kwargs):
@@ -84,7 +84,7 @@ def test_gemini_auto_mode_uses_docker_sandbox_when_available(monkeypatch, tmp_pa
     class Process:
         returncode = 0
 
-        async def communicate(self):
+        async def communicate(self, input=None):
             return b'{"result":"done"}\n', b""
 
     async def spawn(*args, **kwargs):
@@ -113,7 +113,7 @@ def test_disabled_gemini_sandbox_does_not_probe_docker(monkeypatch, tmp_path: Pa
     class Process:
         returncode = 0
 
-        async def communicate(self):
+        async def communicate(self, input=None):
             return b'{"result":"done"}\n', b""
 
     async def spawn(*args, **kwargs):
@@ -152,7 +152,7 @@ def test_required_gemini_sandbox_fails_closed_when_daemon_is_stopped(monkeypatch
     class Process:
         returncode = 1
 
-        async def communicate(self):
+        async def communicate(self, input=None):
             return b"", b"Cannot connect to the Docker daemon"
 
     async def spawn(*args, **kwargs):
