@@ -165,3 +165,36 @@ def test_cli_prompt_is_sent_on_stdin_not_argv(tmp_path, monkeypatch):
     argv_part, stdin_part = result.output_text.split(" stdin=", 1)
     assert "SECRET-PROMPT-TEXT" not in argv_part
     assert stdin_part == "SECRET-PROMPT-TEXT"
+
+
+def test_gemini_stream_json_keeps_only_assistant_content(tmp_path):
+    import asyncio as _asyncio
+    import json as _json
+    import sys
+
+    from orch.config import OrchConfig, ProviderConfig
+    from orch.drivers import HybridAgentDriver
+
+    events = [
+        {"type": "init", "model": "m"},
+        {"type": "message", "role": "user", "content": "the prompt"},
+        {"type": "message", "role": "assistant", "content": "PINE", "delta": True},
+        {"type": "message", "role": "assistant", "content": "APPLE", "delta": True},
+        {"type": "result", "status": "success", "stats": {"input_tokens": 3, "output_tokens": 2}},
+    ]
+    fake = tmp_path / "gemini"
+    fake.write_text(
+        f"#!{sys.executable}\nimport sys\nsys.stdin.read()\n"
+        + "".join(f"print({_json.dumps(_json.dumps(e))})\n" for e in events),
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    config = OrchConfig(
+        providers={"gemini": ProviderConfig(auth="cli_login", binary=str(fake))},
+        security={"gemini_cli_sandbox": "disabled"},
+    )
+    result = _asyncio.run(HybridAgentDriver(config, mcp_server=None)._run_cli_headless(  # type: ignore[arg-type]
+        "a1", "gemini", "cli_login", "m", "the prompt", tmp_path, False,
+    ))
+    assert result.output_text == "PINEAPPLE"
+    assert (result.prompt_tokens, result.completion_tokens) == (3, 2)
