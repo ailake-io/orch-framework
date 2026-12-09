@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import shutil
 from pathlib import Path
@@ -145,6 +147,58 @@ def detect_environment() -> dict[str, dict[str, Any]]:
     return status
 
 
+class UntrustedConfigError(ValueError):
+    """Repository agents.yaml requests command execution settings that the user has not approved."""
+
+
+def _trust_store_path() -> Path:
+    return Path.home() / ".orch" / "trusted.json"
+
+
+def _config_digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def sensitive_config_keys(raw: dict[str, Any]) -> list[str]:
+    """Settings in a repository config that execute commands or relax the sandbox."""
+    found = [key for key in ("merge_gate", "security") if raw.get(key)]
+    providers = raw.get("providers") or {}
+    if isinstance(providers, dict):
+        found += [
+            f"providers.{name}.binary"
+            for name, value in providers.items()
+            if isinstance(value, dict) and value.get("binary")
+        ]
+    return found
+
+
+def is_config_trusted(path: Path) -> bool:
+    if os.getenv("ORCH_TRUST_LOCAL_CONFIG", "").strip() == "1":
+        return True
+    try:
+        trusted = json.loads(_trust_store_path().read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    return isinstance(trusted, dict) and trusted.get(str(path.resolve())) == _config_digest(path)
+
+
+def trust_config(path: Path) -> None:
+    """Record the current content hash of a repository config as approved by the user."""
+    store = _trust_store_path()
+    store.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    try:
+        trusted = json.loads(store.read_text(encoding="utf-8"))
+        if not isinstance(trusted, dict):
+            trusted = {}
+    except (OSError, json.JSONDecodeError):
+        trusted = {}
+    trusted[str(path.resolve())] = _config_digest(path)
+    temporary = store.with_suffix(".tmp")
+    temporary.write_text(json.dumps(trusted, indent=2) + "\n", encoding="utf-8")
+    temporary.chmod(0o600)
+    temporary.replace(store)
+
+
 def load_config(repo_root: Path) -> OrchConfig:
     local_cfg = repo_root / "agents.yaml"
     global_cfg = Path.home() / ".orch" / "config.yaml"
@@ -153,7 +207,15 @@ def load_config(repo_root: Path) -> OrchConfig:
     if global_cfg.exists():
         raw.update(yaml.safe_load(global_cfg.read_text(encoding="utf-8")) or {})
     if local_cfg.exists():
-        raw.update(yaml.safe_load(local_cfg.read_text(encoding="utf-8")) or {})
+        local_raw = yaml.safe_load(local_cfg.read_text(encoding="utf-8")) or {}
+        sensitive = sensitive_config_keys(local_raw) if isinstance(local_raw, dict) else []
+        if sensitive and not is_config_trusted(local_cfg):
+            # A cloned repository must not be able to run commands just because orch was started in it.
+            raise UntrustedConfigError(
+                f"{local_cfg} sets {', '.join(sensitive)}, which can execute commands on this machine. "
+                f"Review the file, then run 'orch trust' in {repo_root} (re-run after every change)."
+            )
+        raw.update(local_raw)
 
     config = build_default_config() if not raw else OrchConfig.model_validate(raw)
     forced_auth = os.getenv("ORCH_FORCE_API_AUTH", "").strip()

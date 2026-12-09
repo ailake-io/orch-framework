@@ -31,6 +31,7 @@ include = ["orch*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+markers = ["real_trust: run with the real agents.yaml trust check"]
 
 [tool.ruff]
 line-length = 120

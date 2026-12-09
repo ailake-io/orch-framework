@@ -7,7 +7,13 @@ from pathlib import Path
 
 import yaml
 
-from orch.config import build_default_config, detect_environment, load_config
+from orch.config import (
+    build_default_config,
+    detect_environment,
+    load_config,
+    sensitive_config_keys,
+    trust_config,
+)
 from orch.coordination import lease_coordinator, repository_namespace, serve_coordination
 from orch.coordination import RemoteLeaseCoordinator
 from orch.history import HistoryReporter
@@ -77,7 +83,8 @@ def cmd_init(repo_root: Path) -> None:
             yaml.safe_dump(default_cfg.model_dump(exclude_none=True), sort_keys=False),
             encoding="utf-8",
         )
-        print(f"Created {cfg_path}")
+        trust_config(cfg_path)
+        print(f"Created {cfg_path} (trusted for this user; re-run 'orch trust' after editing merge_gate/security)")
         if not default_cfg.merge_gate.commands:
             print("No project test command detected; configure merge_gate.commands before merging agent work.")
     else:
@@ -87,6 +94,21 @@ def cmd_init(repo_root: Path) -> None:
     print("\nDetected AI Providers & Auth Modes:")
     for prov, info in env.items():
         print(f"  - {prov:10s} | cli_login={info['cli_logged_in']} | api_key={info['api_key_set']}")
+
+
+def cmd_trust(repo_root: Path) -> None:
+    cfg_path = repo_root / "agents.yaml"
+    if not cfg_path.is_file():
+        raise SystemExit(f"No {cfg_path} to trust")
+    raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+    sensitive = sensitive_config_keys(raw) if isinstance(raw, dict) else []
+    print(f"Trusting {cfg_path}. Settings that can run commands on this machine:")
+    for key in sensitive or ["(none)"]:
+        print(f"  - {key}")
+    if isinstance(raw, dict) and raw.get("merge_gate"):
+        print(yaml.safe_dump({"merge_gate": raw["merge_gate"]}, sort_keys=False).rstrip())
+    trust_config(cfg_path)
+    print("Recorded. Any later change to agents.yaml requires running 'orch trust' again.")
 
 
 def cmd_history(repo_root: Path, by_model: bool, export_fmt: str | None) -> None:
@@ -138,6 +160,7 @@ def main() -> None:
     sub = parser.add_subparsers(dest="command")
 
     sub.add_parser("init", help="Initialize .orch/ and auto-detect CLI logins & API keys")
+    sub.add_parser("trust", help="Approve this repository's agents.yaml (merge-gate commands, binaries, security)")
     sub.add_parser("doctor", help="Check CLI logins, API keys, and environment readiness")
 
     clean_p = sub.add_parser("clean", help="Inspect stale managed worktrees; use --apply to remove safe candidates")
@@ -202,6 +225,10 @@ def main() -> None:
 
     if args.command == "init":
         cmd_init(repo_root)
+        return
+
+    if args.command == "trust":
+        cmd_trust(repo_root)
         return
 
     if args.command == "doctor":

@@ -16,7 +16,11 @@ orch init
 
 Para usar somente o CLI headless, sem instalar Textual, use `pip install -e ".[dev]"`. A dependência da TUI é opcional (`pip install -e ".[tui,dev]"`).
 
-Configure em `agents.yaml` os provedores que pretende usar e as respectivas credenciais no ambiente. `orch doctor` mostra CLIs e variáveis de API detectadas. O projeto precisa ter ao menos um commit Git antes de executar tarefas, pois cada agente recebe um worktree baseado nesse commit.
+Configure em `agents.yaml` os provedores que pretende usar e as respectivas credenciais no ambiente. `orch doctor` mostra CLIs e variáveis de API detectadas.
+
+Um `agents.yaml` do repositório que define `merge_gate`, `security` ou `providers.*.binary` pode executar comandos na sua máquina; por isso só é aceito depois de aprovado com `orch trust` (o hash do arquivo fica em `~/.orch/trusted.json` e qualquer alteração exige nova aprovação). `orch init` aprova automaticamente o arquivo que ele próprio cria. Em ambientes descartáveis (CI, container com seu próprio checkout) use `ORCH_TRUST_LOCAL_CONFIG=1`.
+
+O projeto precisa ter ao menos um commit Git antes de executar tarefas, pois cada agente recebe um worktree baseado nesse commit.
 
 ## Executar uma tarefa
 

@@ -8,6 +8,8 @@ services:
       - ../:/workspace
     environment:
       - ORCH_FORCE_API_AUTH=api_key
+      # The mounted repository is your own checkout; set to 0 to require `orch trust` inside the container.
+      - ORCH_TRUST_LOCAL_CONFIG=${ORCH_TRUST_LOCAL_CONFIG:-1}
       - ORCH_PINNED_PROVIDER=${ORCH_PINNED_PROVIDER-openrouter}
       - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
