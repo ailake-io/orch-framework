@@ -356,12 +356,24 @@ def serve_coordination(
         "ORCH_COORDINATION_MAX_ARTIFACT_BYTES_PER_RUN", 64 * 1024 * 1024, 128 * 1024, 10 * 1024**3
     )
     store.prune_coordination_data(retention_days)
+    # SQLite serves one host, so an in-memory limiter avoids a BEGIN IMMEDIATE write (which
+    # serializes every request) per call. PostgreSQL may back several replicas: keep it shared.
+    allow_request = (
+        store.allow_rate_limited_request if isinstance(store, PostgresBlackboardStore)
+        else _MemoryRateLimiter().allow
+    )
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
         def do_GET(self) -> None:
             self._request_started = time.monotonic()
+            if self.path == "/readyz":
+                # readyz touches the database; throttle it like other unauthenticated traffic.
+                allowed, retry_after = allow_request(f"probe:{self.client_address[0]}", rate_per_minute)
+                if not allowed:
+                    self._respond(429, {"error": "request rate limit exceeded"}, {"Retry-After": str(retry_after)})
+                    return
             if self.path == "/healthz":
                 self._respond(200, {"status": "ok"})
             elif self.path == "/readyz":
@@ -388,7 +400,7 @@ def serve_coordination(
             principal = _authenticate(self.headers.get("Authorization", ""), token, clients)
             rate_key = principal["id"] if principal else f"unauthenticated:{self.client_address[0]}"
             try:
-                allowed, retry_after = store.allow_rate_limited_request(rate_key, rate_per_minute)
+                allowed, retry_after = allow_request(rate_key, rate_per_minute)
             except sqlite3.OperationalError as exc:
                 if "full" in str(exc).lower():
                     self._respond(507, {"error": "coordination database has reached its storage limit"})
@@ -611,6 +623,28 @@ def serve_coordination(
         server.server_close()
         if isinstance(store, PostgresBlackboardStore):
             store.close()
+
+
+class _MemoryRateLimiter:
+    """Fixed one-minute window per principal, same semantics as the database limiter."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._windows: dict[str, tuple[int, int]] = {}
+
+    def allow(self, principal: str, requests_per_minute: int) -> tuple[bool, int]:
+        now = time.time()
+        window_start = int(now // 60) * 60
+        with self._lock:
+            if len(self._windows) > 100_000:  # drop stale windows so random keys cannot grow memory
+                self._windows = {k: v for k, v in self._windows.items() if v[0] == window_start}
+            start, count = self._windows.get(principal, (window_start, 0))
+            if start != window_start:
+                count = 0
+            if count >= requests_per_minute:
+                return False, max(1, window_start + 60 - int(now))
+            self._windows[principal] = (window_start, count + 1)
+            return True, 0
 
 
 class _RequestMetrics:

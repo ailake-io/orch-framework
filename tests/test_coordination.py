@@ -309,3 +309,14 @@ def test_silent_tls_client_does_not_block_other_clients(tmp_path, monkeypatch) -
         assert response.status_code == 200
     finally:
         silent.close()
+
+
+def test_memory_rate_limiter_matches_window_semantics() -> None:
+    from orch.coordination import _MemoryRateLimiter
+
+    limiter = _MemoryRateLimiter()
+    assert limiter.allow("a", 2) == (True, 0)
+    assert limiter.allow("a", 2) == (True, 0)
+    allowed, retry_after = limiter.allow("a", 2)
+    assert not allowed and 1 <= retry_after <= 60
+    assert limiter.allow("b", 2) == (True, 0)
