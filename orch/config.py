@@ -44,7 +44,8 @@ class RoutingPolicy(BaseModel):
     triage_router: RoleTarget = Field(
         default_factory=lambda: RoleTarget(provider="gemini", tier="fast")
     )
-    overflow_to_openrouter: bool = True
+    # Opt-in: on a CLI 429 the task (prompt + repo map) is sent to a third party, OpenRouter.
+    overflow_to_openrouter: bool = False
     roles: dict[str, RoleTarget] = Field(default_factory=dict)
 
 
@@ -290,7 +291,7 @@ def build_default_config() -> OrchConfig:
         },
         routing_policy=RoutingPolicy(
             triage_router=RoleTarget(provider="gemini", tier="fast"),
-            overflow_to_openrouter=True,
+            overflow_to_openrouter=False,
             roles={
                 "architect_and_backend": RoleTarget(
                     provider="claude",
