@@ -205,13 +205,22 @@ def trust_config(path: Path) -> None:
     temporary.replace(store)
 
 
+def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(base.get(key), dict):
+            _deep_merge(base[key], value)
+        else:
+            base[key] = value
+    return base
+
+
 def load_config(repo_root: Path) -> OrchConfig:
     local_cfg = repo_root / "agents.yaml"
     global_cfg = Path.home() / ".orch" / "config.yaml"
     raw: dict[str, Any] = {}
 
     if global_cfg.exists():
-        raw.update(yaml.safe_load(global_cfg.read_text(encoding="utf-8")) or {})
+        _deep_merge(raw, yaml.safe_load(global_cfg.read_text(encoding="utf-8")) or {})
     if local_cfg.exists():
         local_raw = yaml.safe_load(local_cfg.read_text(encoding="utf-8")) or {}
         sensitive = sensitive_config_keys(local_raw) if isinstance(local_raw, dict) else []
@@ -221,7 +230,8 @@ def load_config(repo_root: Path) -> OrchConfig:
                 f"{local_cfg} sets {', '.join(sensitive)}, which can execute commands on this machine. "
                 f"Review the file, then run 'orch trust' in {repo_root} (re-run after every change)."
             )
-        raw.update(local_raw)
+        # Deep merge: a local `security:` block overrides single keys, not the whole global block.
+        _deep_merge(raw, local_raw)
 
     config = build_default_config() if not raw else OrchConfig.model_validate(raw)
     forced_auth = os.getenv("ORCH_FORCE_API_AUTH", "").strip()

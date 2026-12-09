@@ -359,8 +359,11 @@ class BlackboardStore:
 
     def release_lock(self, file_path: str, agent_id: str) -> None:
         with self._connect() as conn:
-            conn.execute("DELETE FROM file_locks WHERE file_path = ? AND agent_id = ?", (file_path, agent_id))
-        self._notify({"event_type": "lock_released", "agent_id": agent_id, "file_path": file_path})
+            deleted = conn.execute(
+                "DELETE FROM file_locks WHERE file_path = ? AND agent_id = ?", (file_path, agent_id)
+            ).rowcount
+        if deleted:
+            self._notify({"event_type": "lock_released", "agent_id": agent_id, "file_path": file_path})
 
     def renew_lock(self, file_path: str, agent_id: str, ttl_seconds: int = 120) -> bool:
         """Extend an unexpired lease only when it is still owned by this process."""

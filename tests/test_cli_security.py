@@ -198,3 +198,20 @@ def test_untrusted_repo_config_cannot_set_commands(tmp_path, monkeypatch):
         load_config(repo)
     cfg.write_text("deployment:\n  worktree_pool_size: 2\n", encoding="utf-8")
     assert load_config(repo).deployment.worktree_pool_size == 2
+
+
+def test_local_config_deep_merges_over_global(tmp_path, monkeypatch):
+    from orch.config import load_config
+
+    home = tmp_path / "home"
+    (home / ".orch").mkdir(parents=True)
+    (home / ".orch" / "config.yaml").write_text(
+        "security:\n  blocked_commands: [dangerous]\n  redact_secrets: true\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("HOME", str(home))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "agents.yaml").write_text("security:\n  require_merge_gate: false\n", encoding="utf-8")
+    config = load_config(repo)
+    assert config.security.blocked_commands == ["dangerous"]
+    assert config.security.require_merge_gate is False

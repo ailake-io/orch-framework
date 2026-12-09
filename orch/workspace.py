@@ -420,7 +420,7 @@ class WorkspaceRunner:
         while True:
             await self._refresh_shared_state()
             current = self._state["tasks"]
-            claimed: list[tuple[WorkspaceTask, str, str]] = []
+            claimed: list[tuple[WorkspaceTask, str, str, str]] = []
             for task in self.manifest.topological_tasks():
                 task_state = current[task.id]
                 if task.id in attempted:
