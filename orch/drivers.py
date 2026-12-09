@@ -164,7 +164,7 @@ class HybridAgentDriver:
 
         if provider == "claude":
             cmd = [
-                "claude", "-p", prompt, "--model", model, "--output-format", "stream-json",
+                "claude", "-p", "--model", model, "--output-format", "stream-json",
                 "--permission-mode", "acceptEdits", "--tools", "Read,Edit,Write,Glob,Grep",
                 "--disallowedTools", "mcp__*", "--restricted", "--strict-mcp-config",
             ]
@@ -176,7 +176,8 @@ class HybridAgentDriver:
                 env["ANTHROPIC_API_KEY"] = ""
                 env["ANTHROPIC_DEFAULT_SONNET_MODEL"] = model
         elif provider == "gemini":
-            cmd = ["gemini", "-p", prompt, "-m", model, "--output-format", "stream-json", "--approval-mode", "auto_edit"]
+            # Gemini appends -p to stdin; the full prompt arrives on stdin.
+            cmd = ["gemini", "-p", "Follow the instructions above.", "-m", model, "--output-format", "stream-json", "--approval-mode", "auto_edit"]
             sandbox_mode = self.config.security.gemini_cli_sandbox
             docker_available, docker_reason = (
                 await self._docker_sandbox_available()
@@ -197,7 +198,7 @@ class HybridAgentDriver:
                 cmd.append("--sandbox")
         elif provider == "codex":
             cmd = [
-                "codex", "exec", prompt, "-m", model, "--json", "--sandbox", "workspace-write",
+                "codex", "exec", "-", "-m", model, "--json", "--sandbox", "workspace-write",
                 "--ask-for-approval", "on-request", "--ignore-user-config", "--ephemeral",
             ]
             if auth_mode == "openrouter_cli" and or_key:
@@ -226,11 +227,13 @@ class HybridAgentDriver:
             *cmd,
             cwd=str(worktree_path),
             env=env,
+            # Prompt goes over stdin: argv is visible to other users via `ps` and is capped by ARG_MAX.
+            stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
         try:
-            out_bytes, err_bytes = await asyncio.wait_for(proc.communicate(), timeout=900)
+            out_bytes, err_bytes = await asyncio.wait_for(proc.communicate(prompt.encode("utf-8")), timeout=900)
         except asyncio.TimeoutError:
             proc.kill()
             await proc.communicate()

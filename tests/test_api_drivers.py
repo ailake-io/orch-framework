@@ -140,3 +140,28 @@ def test_gemini_api_tool_loop_writes_to_worktree(monkeypatch, tmp_path: Path) ->
     assert (worktree / "src/generated.py").read_text(encoding="utf-8") == "VALUE = 3\n"
     assert clients[0].calls[0]["headers"]["x-goog-api-key"] == "test-key"
 
+
+
+def test_cli_prompt_is_sent_on_stdin_not_argv(tmp_path, monkeypatch):
+    import asyncio as _asyncio
+    import sys
+
+    from orch.config import OrchConfig, ProviderConfig
+    from orch.drivers import HybridAgentDriver
+
+    fake = tmp_path / "claude"
+    fake.write_text(
+        f"#!{sys.executable}\nimport json, sys\n"
+        "print(json.dumps({'result': 'argv=' + repr(sys.argv[1:]) + ' stdin=' + sys.stdin.read()}))\n",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    config = OrchConfig(providers={"claude": ProviderConfig(auth="cli_login", binary=str(fake))})
+    driver = HybridAgentDriver(config, mcp_server=None)  # type: ignore[arg-type]
+    result = _asyncio.run(driver._run_cli_headless(
+        "a1", "claude", "cli_login", "m", "SECRET-PROMPT-TEXT", tmp_path, False,
+    ))
+    assert result.success
+    argv_part, stdin_part = result.output_text.split(" stdin=", 1)
+    assert "SECRET-PROMPT-TEXT" not in argv_part
+    assert stdin_part == "SECRET-PROMPT-TEXT"
