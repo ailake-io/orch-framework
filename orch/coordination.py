@@ -106,31 +106,28 @@ class RemoteLeaseCoordinator:
             max_connections=32, max_keepalive_connections=16, keepalive_expiry=30.0
         ))
 
-    async def _request(self, action: str, **payload: Any) -> dict[str, Any]:
-        return await asyncio.to_thread(self._request_sync, f"/v1/leases/{action}", **payload)
-
-    async def acquire(self, key: str, owner: str, intent: str, ttl_seconds: int) -> tuple[bool, str]:
-        result = await self._request("acquire", key=key, owner=owner, intent=intent, ttl_seconds=ttl_seconds)
+    def acquire_sync(self, key: str, owner: str, intent: str, ttl_seconds: int) -> tuple[bool, str]:
+        result = self._request_sync("/v1/leases/acquire", key=key, owner=owner, intent=intent, ttl_seconds=ttl_seconds)
         return bool(result["acquired"]), str(result["message"])
 
+    def renew_sync(self, key: str, owner: str, ttl_seconds: int) -> bool:
+        return bool(self._request_sync("/v1/leases/renew", key=key, owner=owner, ttl_seconds=ttl_seconds)["renewed"])
+
+    def release_sync(self, key: str, owner: str) -> None:
+        self._request_sync("/v1/leases/release", key=key, owner=owner)
+
+    async def acquire(self, key: str, owner: str, intent: str, ttl_seconds: int) -> tuple[bool, str]:
+        return await asyncio.to_thread(self.acquire_sync, key, owner, intent, ttl_seconds)
+
     async def renew(self, key: str, owner: str, ttl_seconds: int) -> bool:
-        result = await self._request("renew", key=key, owner=owner, ttl_seconds=ttl_seconds)
-        return bool(result["renewed"])
+        return await asyncio.to_thread(self.renew_sync, key, owner, ttl_seconds)
 
     async def release(self, key: str, owner: str) -> None:
-        await self._request("release", key=key, owner=owner)
+        await asyncio.to_thread(self.release_sync, key, owner)
 
-    async def acquire_file_lock(self, namespace: str, path: str, owner: str, intent: str, ttl_seconds: int) -> tuple[bool, str]:
-        key = f"{namespace}:file:{hashlib.sha256(path.encode()).hexdigest()}"
-        return await self.acquire(key, owner, intent, ttl_seconds)
-
-    async def renew_file_lock(self, namespace: str, path: str, owner: str, ttl_seconds: int) -> bool:
-        key = f"{namespace}:file:{hashlib.sha256(path.encode()).hexdigest()}"
-        return await self.renew(key, owner, ttl_seconds)
-
-    async def release_file_lock(self, namespace: str, path: str, owner: str) -> None:
-        key = f"{namespace}:file:{hashlib.sha256(path.encode()).hexdigest()}"
-        await self.release(key, owner)
+    @staticmethod
+    def file_lock_key(namespace: str, path: str) -> str:
+        return f"{namespace}:file:{hashlib.sha256(path.encode()).hexdigest()}"
 
     def blackboard_publish(self, namespace: str, agent_id: str, provider: str, model: str,
                            event_type: str, payload: dict[str, Any], contract_key: str | None = None) -> int:
@@ -231,8 +228,8 @@ class CoordinatedBlackboard:
     def acquire_lock(self, file_path: str, agent_id: str, intent: str, ttl_seconds: int = 120) -> tuple[bool, str]:
         owner = f"{agent_id}:{uuid.uuid4().hex}"
         if isinstance(self.coordinator, RemoteLeaseCoordinator):
-            acquired, message = _run_coro_sync(
-                self.coordinator.acquire_file_lock(self.namespace, file_path, owner, intent, ttl_seconds)
+            acquired, message = self.coordinator.acquire_sync(
+                self.coordinator.file_lock_key(self.namespace, file_path), owner, intent, ttl_seconds
             )
         else:
             acquired, message = self.local_store.acquire_lock(
@@ -247,7 +244,7 @@ class CoordinatedBlackboard:
         if owner is None:
             return
         if isinstance(self.coordinator, RemoteLeaseCoordinator):
-            _run_coro_sync(self.coordinator.release_file_lock(self.namespace, file_path, owner))
+            self.coordinator.release_sync(self.coordinator.file_lock_key(self.namespace, file_path), owner)
         else:
             self.local_store.release_lock(f"{self.namespace}:file:{file_path}", owner)
 
@@ -256,8 +253,8 @@ class CoordinatedBlackboard:
         if owner is None:
             return False
         if isinstance(self.coordinator, RemoteLeaseCoordinator):
-            return _run_coro_sync(
-                self.coordinator.renew_file_lock(self.namespace, file_path, owner, ttl_seconds)
+            return self.coordinator.renew_sync(
+                self.coordinator.file_lock_key(self.namespace, file_path), owner, ttl_seconds
             )
         return self.local_store.renew_lock(f"{self.namespace}:file:{file_path}", owner, ttl_seconds)
 
@@ -274,17 +271,6 @@ class CoordinatedBlackboard:
         if isinstance(self.coordinator, LocalLeaseCoordinator):
             return self.local_store.get_delta_events(last_seen_id, exclude_agent)
         return self.coordinator.blackboard_events(self.namespace, last_seen_id, exclude_agent)
-
-
-def _run_coro_sync(coro: Any) -> Any:
-    import concurrent.futures
-
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(coro)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, coro).result()
 
 
 async def acquire_capacity_slot(

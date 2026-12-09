@@ -112,6 +112,14 @@ class OrchestratorEngine:
         if isinstance(self.coordinator, RemoteLeaseCoordinator):
             self.coordinator.close()
 
+    async def _publish(self, **event: object) -> int:
+        # Remote coordination makes this an HTTP call; keep it off the event loop so lease
+        # renewals and other agents are not stalled.
+        return await asyncio.to_thread(self.blackboard.publish_event, **event)
+
+    async def _repo_map(self) -> str:
+        return await asyncio.to_thread(self.repo_mapper.build_repo_map, self.repo_root)
+
     def _build_fixed_prefix(self, agent: TaskNode, repo_map: str) -> str:
         """Immutable prefix block designed to maximize provider prompt/prefix caching."""
         return (
@@ -125,14 +133,14 @@ class OrchestratorEngine:
 
     async def dispatch_prompt(self, user_prompt: str) -> list[str]:
         try:
-            repo_map = self.repo_mapper.build_repo_map(self.repo_root)
+            repo_map = await self._repo_map()
         except Exception as exc:
             message = f"Unable to build repository map: {type(exc).__name__}: {exc}"
             for node in self.agents.values():
                 node.status = "ERROR"
                 node.last_error = message
             try:
-                self.blackboard.publish_event(
+                await self._publish(
                     agent_id="orchestrator",
                     provider="system",
                     model="system",
@@ -144,7 +152,7 @@ class OrchestratorEngine:
             return [f"{node.agent_id}: {message}" for node in self.agents.values()]
 
         # Publish initial shared task envelope to Blackboard
-        self.blackboard.publish_event(
+        await self._publish(
             agent_id="triage-router",
             provider=self.config.routing_policy.triage_router.provider,
             model=self.config.resolve_model(
@@ -175,7 +183,7 @@ class OrchestratorEngine:
                 node.status = "ERROR"
                 node.last_error = f"{type(outcome).__name__}: {outcome}"
                 try:
-                    self.blackboard.publish_event(
+                    await self._publish(
                         agent_id=node.agent_id,
                         provider=node.provider,
                         model=node.model,
@@ -220,7 +228,7 @@ class OrchestratorEngine:
             resume_worktree=resume_worktree,
         )
         self.agents[agent_id] = node
-        repo_map = self.repo_mapper.build_repo_map(self.repo_root)
+        repo_map = await self._repo_map()
         await self.run_agent_turn(
             node,
             repo_map=repo_map,
@@ -243,7 +251,7 @@ class OrchestratorEngine:
         if node.agent_id in self._active_agents:
             reason = "Agent already has an active task; retry after it finishes."
             try:
-                self.blackboard.publish_event(
+                await self._publish(
                     agent_id=node.agent_id,
                     provider=node.provider,
                     model=node.model,
@@ -264,7 +272,7 @@ class OrchestratorEngine:
             reason = f"Could not reach the worktree coordination service; task was not started ({type(exc).__name__}: {exc})."
             node.last_error = reason
             try:
-                self.blackboard.publish_event(
+                await self._publish(
                     agent_id=node.agent_id,
                     provider=node.provider,
                     model=node.model,
@@ -277,7 +285,7 @@ class OrchestratorEngine:
         if not acquired:
             reason = f"Agent worktree is already in use by another orch process ({lock_message})."
             try:
-                self.blackboard.publish_event(
+                await self._publish(
                     agent_id=node.agent_id,
                     provider=node.provider,
                     model=node.model,
@@ -356,7 +364,7 @@ class OrchestratorEngine:
             node.status = "ERROR"
             node.last_error = message
             try:
-                self.blackboard.publish_event(
+                await self._publish(
                     agent_id=node.agent_id,
                     provider=node.provider,
                     model=node.model,
@@ -437,7 +445,9 @@ class OrchestratorEngine:
         )
         node.branch = slot.branch
 
-        deltas = self.blackboard.get_delta_events(node.last_seen_event_id, exclude_agent=node.agent_id)
+        deltas = await asyncio.to_thread(
+            self.blackboard.get_delta_events, node.last_seen_event_id, exclude_agent=node.agent_id
+        )
         if deltas:
             node.last_seen_event_id = max(d["id"] for d in deltas)
 
@@ -447,7 +457,7 @@ class OrchestratorEngine:
         if extra_instruction:
             human_notes = f"{human_notes}\n{extra_instruction}".strip()
 
-        fixed_prefix = self._build_fixed_prefix(node, repo_map or self.repo_mapper.build_repo_map(self.repo_root))
+        fixed_prefix = self._build_fixed_prefix(node, repo_map or await self._repo_map())
         dynamic_prompt = (
             f"=== DELTA EVENTS FROM PEER MODELS ===\n{delta_summary}\n\n"
             f"=== OBJECTIVE ===\n{node.objective}\n"
@@ -518,7 +528,7 @@ class OrchestratorEngine:
         summary_snippet, _ = self.store.redactor.redact(summary_snippet)
         node.last_summary = summary_snippet
         recorded_diff_stat = diff_stat if self.config.history.track_diffs else ""
-        self.blackboard.publish_event(
+        await self._publish(
             agent_id=node.agent_id,
             provider=result.provider,
             model=result.routed_model,

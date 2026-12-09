@@ -309,7 +309,7 @@ class WorkspaceRunner:
                     "merge_error": "",
                     "attempts": 0,
                 }
-        self._save_state()
+        await self._save_state()
 
         pending: set[str] = set()
         for task in self.manifest.tasks:
@@ -320,7 +320,7 @@ class WorkspaceRunner:
                 item["status"] = "pending"
                 item["attempts"] = int(item.get("attempts", 0)) + 1
                 pending.add(task.id)
-        self._save_state()
+        await self._save_state()
         task_by_id = {task.id: task for task in self.manifest.tasks}
         while pending:
             progressed = False
@@ -334,7 +334,7 @@ class WorkspaceRunner:
                     pending.remove(task_id)
                     progressed = True
             if progressed:
-                self._save_state()
+                await self._save_state()
             ready = [
                 task_by_id[task_id]
                 for task_id in pending
@@ -350,12 +350,12 @@ class WorkspaceRunner:
                         self._state["tasks"][task_id]["status"] = "blocked"
                         self._state["tasks"][task_id]["error"] = "Prerequisites are not in a runnable state."
                     pending.clear()
-                    self._save_state()
+                    await self._save_state()
                 break
             for task in ready:
                 pending.remove(task.id)
                 self._state["tasks"][task.id]["status"] = "running"
-            self._save_state()
+            await self._save_state()
             outcomes = await asyncio.gather(*(self._execute_task(task) for task in ready), return_exceptions=True)
             for task, outcome in zip(ready, outcomes):
                 task_state = self._state["tasks"][task.id]
@@ -364,7 +364,7 @@ class WorkspaceRunner:
                     task_state["error"] = f"{type(outcome).__name__}: {outcome}"
                 else:
                     task_state.update(outcome)
-            self._save_state()
+            await self._save_state()
 
         statuses = {item["status"] for item in self._state["tasks"].values()}
         if statuses <= {"merge_ready", "merged"}:
@@ -372,7 +372,7 @@ class WorkspaceRunner:
         else:
             self._state["status"] = "completed_with_failures"
         self._state["finished_at"] = _now()
-        self._save_state()
+        await self._save_state()
         return self._state
 
     async def _run_distributed(self) -> dict[str, Any]:
@@ -458,7 +458,7 @@ class WorkspaceRunner:
                 task_state["branch"] = f"ai/{agent_id}"
                 repo_root = self.manifest.repository_path(self.manifest_path, task.repository)
                 task_state["worktree"] = str(repo_root / ".orch" / "worktrees" / agent_id)
-                self._save_state()
+                await self._save_state()
                 claimed.append((task, claim_key, capacity_key, owner))
                 if len(claimed) >= self.worker_slots:
                     break
@@ -477,7 +477,7 @@ class WorkspaceRunner:
                                            "error": f"{type(outcome).__name__}: {outcome}"})
                     else:
                         task_state.update(outcome)
-                    self._save_state()
+                    await self._save_state()
             await self._refresh_shared_state()
             statuses = {task["status"] for task in self._state["tasks"].values()}
             if statuses <= {"merge_ready", "merged", "error", "blocked"}:
@@ -486,7 +486,7 @@ class WorkspaceRunner:
                 else:
                     self._state["status"] = "completed_with_failures"
                 self._state["finished_at"] = _now()
-                self._save_state()
+                await self._save_state()
                 return self._state
             if not claimed:
                 failed_dependencies = [
@@ -501,7 +501,7 @@ class WorkspaceRunner:
                     for task in failed_dependencies:
                         self._state["tasks"][task.id]["status"] = "blocked"
                         self._state["tasks"][task.id]["error"] = "A prerequisite task did not pass its Merge Gate."
-                    self._save_state()
+                    await self._save_state()
                     continue
                 await asyncio.sleep(1.0)
 
@@ -572,7 +572,7 @@ class WorkspaceRunner:
         agent_id = f"w-{self.run_id[:8]}-{task.id}"
         task_state["branch"] = f"ai/{agent_id}"
         task_state["worktree"] = str(repo_root / ".orch" / "worktrees" / agent_id)
-        self._save_state()
+        await self._save_state()
         context = await self._dependency_context(task)
         objective = task.prompt
         same_repo_dependencies = [
@@ -694,7 +694,7 @@ class WorkspaceRunner:
             collected.append(relative_target.as_posix())
         return collected
 
-    def _save_state(self) -> None:
+    async def _save_state(self) -> None:
         if not self.run_dir.exists():
             return
         if self.distributed and isinstance(self.coordinator, RemoteLeaseCoordinator):
@@ -709,13 +709,15 @@ class WorkspaceRunner:
                 if key != "tasks" and value != base.get(key)
             }
             for _attempt in range(12):
-                current = self.coordinator.get_workspace_state_sync(self.workspace_namespace, self.run_id)
+                # Network calls run in a worker thread; merging stays on the event loop thread so
+                # concurrent tasks never mutate self._state from two threads.
+                current = await self.coordinator.get_workspace_state(self.workspace_namespace, self.run_id)
                 revision, merged = current if current is not None else (None, local_state)
                 merged = copy.deepcopy(merged)
                 merged.setdefault("tasks", {}).update(changed_tasks)
                 merged.update(changed_top)
                 try:
-                    self._remote_revision = self.coordinator.put_workspace_state_sync(
+                    self._remote_revision = await self.coordinator.put_workspace_state(
                         self.workspace_namespace, self.run_id, merged, revision
                     )
                     self._state = merged

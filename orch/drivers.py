@@ -445,7 +445,7 @@ class HybridAgentDriver:
                         arguments = json.loads(function.get("arguments") or "{}")
                     except json.JSONDecodeError:
                         arguments = {}
-                    result = workspace.invoke(function.get("name", ""), arguments)
+                    result = await asyncio.to_thread(workspace.invoke, function.get("name", ""), arguments)
                     if function.get("name") == "write_file" and result.get("ok"):
                         files_modified.append(result["path"])
                     messages.append(
@@ -592,7 +592,7 @@ class HybridAgentDriver:
                 messages.append({"role": "assistant", "content": content_blocks})
                 results = []
                 for call in calls:
-                    result = workspace.invoke(call.get("name", ""), call.get("input") or {})
+                    result = await asyncio.to_thread(workspace.invoke, call.get("name", ""), call.get("input") or {})
                     if call.get("name") == "write_file" and result.get("ok"):
                         files_modified.append(result["path"])
                     results.append(
@@ -700,7 +700,7 @@ class HybridAgentDriver:
                 responses = []
                 for call in calls:
                     name = call.get("name", "")
-                    result = workspace.invoke(name, call.get("args") or {})
+                    result = await asyncio.to_thread(workspace.invoke, name, call.get("args") or {})
                     if name == "write_file" and result.get("ok"):
                         files_modified.append(result["path"])
                     responses.append({"functionResponse": {"name": name, "response": result}})
