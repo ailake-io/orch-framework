@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+from urllib.parse import urlparse
 import re
 import os
 import shutil
@@ -14,7 +15,7 @@ from typing import Any
 import httpx
 
 from orch.api_workspace import AgentWorkspace
-from orch.config import OrchConfig
+from orch.config import OrchConfig, provider_endpoint
 from orch.mcp_server import SharedMCPServer
 from orch.security import sanitized_process_environment
 
@@ -161,16 +162,8 @@ class HybridAgentDriver:
                         dynamic_prompt=dynamic_prompt,
                         worktree_path=worktree_path,
                     )
-            elif provider == "openrouter":
-                res = await self._run_openrouter_api(
-                    agent_id=agent_id,
-                    model=model,
-                    system_prefix=system_prefix,
-                    dynamic_prompt=dynamic_prompt,
-                    worktree_path=worktree_path,
-                )
             else:
-                res = await self._run_direct_api(
+                res = await self._run_api(
                     agent_id=agent_id,
                     provider=provider,
                     model=model,
@@ -205,7 +198,11 @@ class HybridAgentDriver:
         env = sanitized_process_environment({"AGENT_ID": agent_id})
         or_key = os.getenv("OPENROUTER_API_KEY", "")
 
-        if provider == "claude":
+        # Any provider name can drive one of the supported agent CLIs; `api` picks which.
+        cli = provider if provider in ("claude", "gemini", "codex") else {
+            "anthropic": "claude", "gemini": "gemini", "openai": "codex",
+        }[provider_endpoint(provider, self.config.providers.get(provider))[0]]
+        if cli == "claude":
             cmd = [
                 "claude", "-p", "--model", model, "--output-format", "stream-json", "--verbose",
                 "--permission-mode", "acceptEdits", "--tools", "Read,Edit,Write,Glob,Grep",
@@ -218,7 +215,7 @@ class HybridAgentDriver:
                 env["ANTHROPIC_AUTH_TOKEN"] = or_key
                 env["ANTHROPIC_API_KEY"] = ""
                 env["ANTHROPIC_DEFAULT_SONNET_MODEL"] = model
-        elif provider == "gemini":
+        elif cli == "gemini":
             # Gemini CLI's API-key / Vertex auth reads these; the sanitized env would drop them.
             for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_CLOUD_PROJECT",
                          "GOOGLE_CLOUD_PROJECT_ID", "GOOGLE_APPLICATION_CREDENTIALS"):
@@ -252,7 +249,7 @@ class HybridAgentDriver:
                 )
             if sandbox_mode == "required" or (sandbox_mode == "auto" and docker_available):
                 cmd.append("--sandbox")
-        elif provider == "codex":
+        elif cli == "codex":
             cmd = [
                 "codex", "exec", "-", "-m", model, "--json", "--sandbox", "workspace-write",
                 # `codex exec` is non-interactive and rejects --ask-for-approval.
@@ -261,8 +258,6 @@ class HybridAgentDriver:
             if auth_mode == "openrouter_cli" and or_key:
                 env["OPENAI_BASE_URL"] = "https://openrouter.ai/api/v1"
                 env["OPENAI_API_KEY"] = or_key
-        else:
-            return await self._run_openrouter_api(agent_id, model, "", prompt, worktree_path)
 
         binary = cmd[0]
         provider_config = self.config.providers.get(provider)
@@ -392,46 +387,65 @@ class HybridAgentDriver:
         return prov_cfg.timeout_seconds if prov_cfg else 120.0
 
     async def _run_openrouter_api(
+        self, agent_id: str, model: str, system_prefix: str, dynamic_prompt: str, worktree_path: Path,
+    ) -> DriverResult:
+        return await self._run_api(agent_id, "openrouter", model, system_prefix, dynamic_prompt, worktree_path)
+
+    async def _run_api(
         self,
         agent_id: str,
+        provider: str,
         model: str,
         system_prefix: str,
         dynamic_prompt: str,
         worktree_path: Path,
     ) -> DriverResult:
-        api_key = os.getenv("OPENROUTER_API_KEY", "")
-        if not api_key:
+        """Any provider: the wire protocol, base URL and key variable come from its config."""
+        prov_cfg = self.config.providers.get(provider)
+        api, base_url, key_envs = provider_endpoint(provider, prov_cfg)
+        if not base_url:
             return DriverResult(
-                agent_id=agent_id,
-                provider="openrouter",
-                auth_mode="api_key",
-                requested_model=model,
-                routed_model=model,
-                output_text="[OPENROUTER_API_KEY not set]",
-                success=False,
+                agent_id, provider, "api_key", model, model,
+                f"Provider '{provider}' needs base_url in agents.yaml (and api: openai|anthropic|gemini "
+                "if it is not OpenAI-compatible).", success=False,
             )
+        api_key = next((os.environ[v] for v in key_envs if os.getenv(v)), "")
+        host = urlparse(base_url).hostname or ""
+        if not api_key and host not in ("localhost", "127.0.0.1", "::1"):
+            return self._missing_key_result(agent_id, provider, model, key_envs[0])
 
-        prov_cfg = self.config.providers.get("openrouter")
-        fallbacks = prov_cfg.fallback_chain if prov_cfg else []
-        models_list = [model] + [m for m in fallbacks if m != model]
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "HTTP-Referer": "https://github.com/ailake-io/orch-framework",
-            "X-Title": "orch-multi-ai-framework",
-        }
+        if api == "anthropic":
+            return await self._run_anthropic_tools(
+                agent_id, provider, model, system_prefix, dynamic_prompt, worktree_path, api_key, base_url=base_url
+            )
+        if api == "gemini":
+            return await self._run_gemini_tools(
+                agent_id, provider, model, system_prefix, dynamic_prompt, worktree_path, api_key, base_url=base_url
+            )
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        extra: dict[str, Any] = {}
+        if host == "openrouter.ai":
+            # OpenRouter-only extensions: model fallback list and upstream routing preference.
+            fallbacks = prov_cfg.fallback_chain if prov_cfg else []
+            extra = {
+                "models": ([model] + [m for m in fallbacks if m != model])[:3],
+                "provider_sort": prov_cfg.routing if prov_cfg else "throughput",
+            }
+            headers["HTTP-Referer"] = "https://github.com/ailake-io/orch-framework"
+            headers["X-Title"] = "orch-multi-ai-framework"
         return await self._run_openai_compatible_tools(
             agent_id=agent_id,
-            provider="openrouter",
+            provider=provider,
             model=model,
             system_prefix=system_prefix,
             dynamic_prompt=dynamic_prompt,
             worktree_path=worktree_path,
             api_key=api_key,
-            url=f"{((prov_cfg.base_url if prov_cfg else None) or 'https://openrouter.ai/api/v1').rstrip('/')}/chat/completions",
+            url=f"{base_url}/chat/completions",
             headers=headers,
-            models=models_list[:3],
-            provider_sort=prov_cfg.routing if prov_cfg else "throughput",
+            **extra,
         )
 
     async def _run_openai_compatible_tools(
@@ -552,49 +566,6 @@ class HybridAgentDriver:
             success=False,
         )
 
-    async def _run_direct_api(
-        self,
-        agent_id: str,
-        provider: str,
-        model: str,
-        system_prefix: str,
-        dynamic_prompt: str,
-        worktree_path: Path,
-    ) -> DriverResult:
-        if provider == "openai" or provider == "codex":
-            key = os.getenv("OPENAI_API_KEY", "")
-            if not key:
-                return self._missing_key_result(agent_id, provider, model, "OPENAI_API_KEY")
-            return await self._run_openai_compatible_tools(
-                agent_id=agent_id,
-                provider=provider,
-                model=model,
-                system_prefix=system_prefix,
-                dynamic_prompt=dynamic_prompt,
-                worktree_path=worktree_path,
-                api_key=key,
-                url="https://api.openai.com/v1/chat/completions",
-                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-            )
-
-        if provider == "anthropic" or provider == "claude":
-            key = os.getenv("ANTHROPIC_API_KEY", "")
-            if not key:
-                return self._missing_key_result(agent_id, provider, model, "ANTHROPIC_API_KEY")
-            return await self._run_anthropic_tools(
-                agent_id, provider, model, system_prefix, dynamic_prompt, worktree_path, key
-            )
-
-        if provider == "gemini":
-            key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY", "")
-            if not key:
-                return self._missing_key_result(agent_id, provider, model, "GEMINI_API_KEY")
-            return await self._run_gemini_tools(
-                agent_id, provider, model, system_prefix, dynamic_prompt, worktree_path, key
-            )
-
-        return DriverResult(agent_id, provider, "api_key", model, model, f"Unsupported provider: {provider}", success=False)
-
     @staticmethod
     def _missing_key_result(agent_id: str, provider: str, model: str, variable: str) -> DriverResult:
         return DriverResult(
@@ -616,6 +587,7 @@ class HybridAgentDriver:
         dynamic_prompt: str,
         worktree_path: Path,
         api_key: str,
+        base_url: str = "",
     ) -> DriverResult:
         workspace = AgentWorkspace(
             worktree_path, agent_id, self.mcp.store,
@@ -646,7 +618,7 @@ class HybridAgentDriver:
                     "tools": tools,
                     "messages": messages,
                 }
-                resp = await _post_with_retry(client, "https://api.anthropic.com/v1/messages", payload, headers)
+                resp = await _post_with_retry(client, f"{base_url or 'https://api.anthropic.com'}/v1/messages", payload, headers)
                 if resp.status_code >= 400:
                     return DriverResult(
                         agent_id, provider, "api_key", model, model,
@@ -702,6 +674,7 @@ class HybridAgentDriver:
         dynamic_prompt: str,
         worktree_path: Path,
         api_key: str,
+        base_url: str = "",
     ) -> DriverResult:
         workspace = AgentWorkspace(
             worktree_path, agent_id, self.mcp.store,
@@ -727,7 +700,7 @@ class HybridAgentDriver:
             }
             for spec in self._workspace_tool_specs()
         ]
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        url = f"{base_url or 'https://generativelanguage.googleapis.com/v1beta'}/models/{model}:generateContent"
         headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
         contents: list[dict[str, Any]] = [{"role": "user", "parts": [{"text": dynamic_prompt}]}]
         prompt_tokens = cached_tokens = completion_tokens = 0

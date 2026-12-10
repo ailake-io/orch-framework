@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from orch.ast_compressor import RepoMapExtractor
-from orch.config import OrchConfig, RoleTarget
+from orch.config import OrchConfig, RoleTarget, provider_endpoint
 from orch.coordination import (
     CoordinatedBlackboard,
     RemoteLeaseCoordinator,
@@ -602,7 +602,9 @@ class OrchestratorEngine:
             )
             # Claude/Gemini CLIs can resume the agent's session, which already holds the files it read,
             # instead of re-reading them from scratch. Fall back to a fresh session if resume fails.
-            resumable = node.auth_mode != "api_key" and result.provider in ("claude", "gemini")
+            resumable = node.auth_mode != "api_key" and provider_endpoint(
+                result.provider, self.config.providers.get(result.provider)
+            )[0] in ("anthropic", "gemini")  # Claude Code / Gemini CLI sessions; codex runs --ephemeral
             fix = await self.driver.execute(
                 agent_id=node.agent_id, provider=result.provider, model=result.routed_model,
                 system_prefix=fixed_prefix, dynamic_prompt=fix_prompt, worktree_path=slot.path,

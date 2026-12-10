@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 from pathlib import Path
 
 import yaml
@@ -240,7 +241,22 @@ def main() -> None:
         return
 
     if args.command == "doctor":
-        print(json.dumps(detect_environment(), indent=2))
+        report = detect_environment()
+        try:
+            cfg = load_config(repo_root)
+        except Exception as exc:  # untrusted or invalid config: still report the environment
+            report["config_error"] = {"detail": str(exc)}
+        else:
+            from orch.config import provider_endpoint
+
+            for name, prov in cfg.providers.items():
+                api, base_url, key_envs = provider_endpoint(name, prov)
+                entry = report.setdefault(name, {})
+                entry.update({
+                    "auth": prov.auth, "api": api, "base_url": base_url, "api_key_env": key_envs[0],
+                    "api_key_set": any(os.getenv(v) for v in key_envs), "models": prov.models,
+                })
+        print(json.dumps(report, indent=2))
         return
 
     if args.command == "clean":

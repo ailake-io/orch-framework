@@ -127,6 +127,36 @@ Mantenha o manifesto sem alterações entre `run`, `status`, `merge` e `recover`
 
 Para rodar só com modelos locais, aponte o provedor `openrouter` para qualquer servidor compatível com a API OpenAI, por exemplo Ollama: `base_url: "http://localhost:11434/v1"`, modelos como `qwen3:8b` e `OPENROUTER_API_KEY=ollama`. Modelos locais são lentos; aumente `providers.openrouter.timeout_seconds` (padrão 120 s por requisição). Como `base_url` redireciona prompts e a chave, ele também exige `orch trust`.
 
+### Qualquer provedor de IA
+
+O nome do provedor em `providers` é livre. Para cada um, informe o protocolo (`api`), o endereço (`base_url`) e a variável com a chave (`api_key_env`):
+
+```yaml
+providers:
+  groq:                      # qualquer API compatível com OpenAI: Groq, Together, Mistral, DeepSeek,
+    auth: api_key            # Fireworks, xAI, vLLM, LM Studio, gateways corporativos...
+    base_url: "https://api.groq.com/openai/v1"
+    api_key_env: GROQ_API_KEY   # padrão: <NOME>_API_KEY
+    models: {fast: "llama-3.3-70b-versatile"}
+  ollama:                    # local: sem chave quando base_url é localhost
+    auth: api_key
+    base_url: "http://localhost:11434/v1"
+    timeout_seconds: 600
+    models: {fast: "qwen3:8b"}
+  corp-claude:               # gateway/proxy que fala o protocolo da Anthropic
+    auth: api_key
+    api: anthropic           # openai (padrão) | anthropic | gemini
+    base_url: "https://llm.minhaempresa.com"
+    api_key_env: CORP_LLM_KEY
+    models: {balanced: "claude-sonnet-5"}
+routing_policy:
+  roles:
+    architect_and_backend: {provider: corp-claude, tier: balanced}
+    qa_and_tests: {provider: groq, tier: fast}
+```
+
+Os nomes `claude`/`anthropic`, `gemini`, `openai`/`codex` e `openrouter` já trazem protocolo, endereço e chave padrão. Um nome novo exige `base_url`, para a chave nunca ir a um endpoint padrão por engano. Com `auth: cli_login`, qualquer nome pode usar uma das CLIs suportadas, escolhida por `api` (`anthropic` → Claude Code, `gemini` → Gemini CLI, `openai` → Codex). `orch doctor` mostra protocolo, endereço e se a chave de cada provedor configurado está definida. `base_url` e `api_key_env` exigem `orch trust`, pois decidem para onde prompts e chaves são enviados. Os agentes precisam de um modelo com suporte a chamadas de ferramentas (tool calling).
+
 Para autenticação por API, os agentes recebem ferramentas limitadas a listar, ler (inteiro ou por intervalo de linhas), editar trechos (`edit_file`) e escrever arquivos no próprio worktree. O jail bloqueia caminhos externos, metadados Git/Orch e arquivos de credenciais, e o redator remove segredos detectados antes de enviar conteúdo lido ao provedor. Essas ferramentas de API não executam comandos de shell; os comandos de qualidade são definidos pelo operador em `merge_gate.commands`.
 
 Para autenticação por CLI, o `orch` envia apenas um ambiente reduzido ao processo filho. Claude recebe somente ferramentas de arquivo, usa `--restricted` para limitar ferramentas integradas ao diretório de trabalho e carrega apenas configurações gerenciadas e as passadas explicitamente; consulte a [referência da CLI Claude](https://code.claude.com/docs/en/cli-reference#cli-flags). Esse modo exige Claude Code v2.1.248 ou posterior e não é um sandbox do sistema operacional. Gemini usa `auto_edit` e ativa o [sandbox nativo](https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/sandbox.md) quando o executável Docker e o daemon estão acessíveis. Codex roda `codex exec` não interativo com `workspace-write`, sem aprovações, e ignora configurações do usuário ([sandbox Codex](https://developers.openai.com/codex/security)). `security.gemini_cli_sandbox` aceita `required` (padrão), `auto` ou `disabled`. O modo `required` falha fechado se Docker ou o daemon não estiver disponível; `auto` permite continuar só com as confirmações nativas da CLI. Esses controles são específicos de cada ferramenta e não formam um sandbox comum do sistema operacional. O `orch clean` lista candidatos sem apagar; `orch clean --apply` remove somente worktrees limpos, mesclados e sem lease ativo, preservando alterações e branches pendentes. As CLIs precisam oferecer as opções de isolamento usadas pelo `orch`; use `orch doctor` para conferir a instalação.

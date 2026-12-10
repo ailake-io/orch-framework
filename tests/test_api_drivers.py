@@ -306,3 +306,75 @@ def test_post_with_retry_waits_out_short_rate_limits(monkeypatch) -> None:
     assert ok.status_code == 200 and sleeps == [3.5]
     daily = asyncio.run(_post_with_retry(Client([Resp(429, '"retryDelay": "3600s"')]), "u", {}, {}))
     assert daily.status_code == 429 and sleeps == [3.5]
+
+
+@pytest.mark.parametrize(
+    ("name", "cfg", "env", "expected_url", "auth_header"),
+    [
+        ("groq", {"base_url": "https://api.groq.com/openai/v1", "api_key_env": "MY_GROQ"}, {"MY_GROQ": "g"},
+         "https://api.groq.com/openai/v1/chat/completions", "Bearer g"),
+        ("ollama", {"base_url": "http://localhost:11434/v1"}, {}, "http://localhost:11434/v1/chat/completions", None),
+        ("mistral", {"base_url": "https://api.mistral.ai/v1"}, {"MISTRAL_API_KEY": "m"},
+         "https://api.mistral.ai/v1/chat/completions", "Bearer m"),
+    ],
+)
+def test_any_named_openai_compatible_provider(monkeypatch, tmp_path, name, cfg, env, expected_url, auth_header):
+    seen: dict[str, Any] = {}
+
+    class Client(FakeClient):
+        async def post(self, url, *, json, headers):
+            seen.update(url=url, headers=headers, payload=json)
+            return FakeResponse({"choices": [{"message": {"content": "ok"}}]})
+
+    monkeypatch.setattr(drivers_module.httpx, "AsyncClient", lambda timeout: Client(timeout, []))
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    (tmp_path / "wt").mkdir()
+    config = OrchConfig(providers={name: ProviderConfig(auth="api_key", **cfg)})
+    driver = HybridAgentDriver(config, SimpleNamespace(store=BlackboardStore(tmp_path / "s.db")))
+    result = asyncio.run(driver.execute(
+        agent_id="a", provider=name, model="m", system_prefix="s", dynamic_prompt="t", worktree_path=tmp_path / "wt",
+    ))
+    assert result.success, result.output_text
+    assert seen["url"] == expected_url
+    assert seen["headers"].get("Authorization") == auth_header
+    assert "models" not in seen["payload"]  # OpenRouter-only extension stays off other hosts
+
+
+def test_named_provider_can_speak_anthropic_protocol(monkeypatch, tmp_path):
+    seen: dict[str, Any] = {}
+
+    class Client(FakeClient):
+        async def post(self, url, *, json, headers):
+            seen.update(url=url, headers=headers)
+            return FakeResponse({"content": [{"type": "text", "text": "ok"}], "usage": {}})
+
+    monkeypatch.setattr(drivers_module.httpx, "AsyncClient", lambda timeout: Client(timeout, []))
+    monkeypatch.setenv("GATEWAY_KEY", "k")
+    (tmp_path / "wt").mkdir()
+    config = OrchConfig(providers={"corp-claude": ProviderConfig(
+        auth="api_key", api="anthropic", base_url="https://llm.corp.example", api_key_env="GATEWAY_KEY")})
+    driver = HybridAgentDriver(config, SimpleNamespace(store=BlackboardStore(tmp_path / "s.db")))
+    result = asyncio.run(driver.execute(
+        agent_id="a", provider="corp-claude", model="m", system_prefix="s", dynamic_prompt="t",
+        worktree_path=tmp_path / "wt",
+    ))
+    assert result.success
+    assert seen["url"] == "https://llm.corp.example/v1/messages" and seen["headers"]["x-api-key"] == "k"
+
+
+def test_missing_key_names_the_env_var(tmp_path):
+    (tmp_path / "wt").mkdir()
+    config = OrchConfig(providers={"together": ProviderConfig(auth="api_key", base_url="https://api.together.xyz/v1")})
+    driver = HybridAgentDriver(config, SimpleNamespace(store=BlackboardStore(tmp_path / "s.db")))
+    result = asyncio.run(driver.execute(
+        agent_id="a", provider="together", model="m", system_prefix="s", dynamic_prompt="t",
+        worktree_path=tmp_path / "wt",
+    ))
+    assert not result.success and "TOGETHER_API_KEY" in result.output_text
+    nourl = OrchConfig(providers={"acme": ProviderConfig(auth="api_key")})
+    result = asyncio.run(HybridAgentDriver(nourl, SimpleNamespace(store=BlackboardStore(tmp_path / "t.db"))).execute(
+        agent_id="a", provider="acme", model="m", system_prefix="s", dynamic_prompt="t",
+        worktree_path=tmp_path / "wt",
+    ))
+    assert not result.success and "needs base_url" in result.output_text
