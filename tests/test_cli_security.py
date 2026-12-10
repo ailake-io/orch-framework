@@ -235,7 +235,7 @@ def test_generic_agent_cli_runs_configured_command(tmp_path, monkeypatch):
         "prompt = sys.stdin.read()\n"
         "assert pathlib.Path(sys.argv[2]).read_text() == prompt\n"
         "pathlib.Path('out.txt').write_text(sys.argv[1] + ' ' + os.environ.get('MY_AGENT_KEY', '') + ' ' + os.environ.get('FIXED', ''))\n"
-        "print('edited out.txt')\n",
+        "print('\\x1b[32medited out.txt\\x1b[0m')\n",
         encoding="utf-8",
     )
     fake.chmod(0o755)
