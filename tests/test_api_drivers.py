@@ -120,6 +120,7 @@ def test_anthropic_api_tool_loop_writes_to_worktree(monkeypatch, tmp_path: Path)
     assert result.files_modified == ["src/generated.py"]
     assert (worktree / "src/generated.py").read_text(encoding="utf-8") == "VALUE = 2\n"
     assert clients[0].calls[0]["headers"]["x-api-key"] == "test-key"
+    assert clients[0].calls[0]["payload"]["system"][0]["cache_control"] == {"type": "ephemeral"}
 
 
 def test_gemini_api_tool_loop_writes_to_worktree(monkeypatch, tmp_path: Path) -> None:

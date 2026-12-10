@@ -614,7 +614,9 @@ class HybridAgentDriver:
                 payload = {
                     "model": model,
                     "max_tokens": 4096,
-                    "system": system_prefix,
+                    # Cache breakpoint after tools + fixed prefix (rules + repo map): every later loop
+                    # turn and agent re-reads it at the cached rate instead of full input price.
+                    "system": [{"type": "text", "text": system_prefix, "cache_control": {"type": "ephemeral"}}],
                     "tools": tools,
                     "messages": messages,
                 }
