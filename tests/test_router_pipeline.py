@@ -78,3 +78,15 @@ def test_triage_skips_agents_the_goal_does_not_need(tmp_path: Path) -> None:
     assert asyncio.run(engine.dispatch_prompt("x", roles=["frontend"])) == []
     assert ran == ["frontend"]
     assert "unknown agent" in asyncio.run(engine.dispatch_prompt("x", roles=["nope"]))[0]
+
+
+def test_compact_deltas_drops_gate_logs_and_limits_events() -> None:
+    from orch.router import _compact_deltas
+
+    events = [
+        {"agent_id": "backend", "event_type": "turn_completed",
+         "payload": {"summary": "added multiply", "diff_stat": "1 file", "merge_gate": "LONG LOG " * 500}},
+    ] * 25
+    text = _compact_deltas(events)
+    assert "LONG LOG" not in text and "(5 older events omitted)" in text
+    assert text.count("- backend turn_completed: added multiply [1 file]") == 20

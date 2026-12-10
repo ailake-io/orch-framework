@@ -514,7 +514,7 @@ class OrchestratorEngine:
         if deltas:
             node.last_seen_event_id = max(d["id"] for d in deltas)
 
-        delta_summary = json.dumps(deltas, ensure_ascii=False, indent=2) if deltas else "No new peer updates."
+        delta_summary = _compact_deltas(deltas)
         human_notes = "\n".join(node.inbox) if node.inbox else ""
         node.inbox.clear()
         if extra_instruction:
@@ -662,3 +662,17 @@ class OrchestratorEngine:
             record.files_touched = []
             record.diff_stat = ""
         self.store.record_history(record)
+
+
+def _compact_deltas(deltas: list[dict], limit: int = 20) -> str:
+    """One short line per peer event; the full payload (gate logs etc.) stays on the Blackboard."""
+    if not deltas:
+        return "No new peer updates."
+    lines = []
+    for event in deltas[-limit:]:
+        payload = event.get("payload") or {}
+        detail = payload.get("summary") or payload.get("goal") or payload.get("error") or ""
+        diff = f" [{payload['diff_stat']}]" if payload.get("diff_stat") else ""
+        lines.append(f"- {event.get('agent_id')} {event.get('event_type')}: {str(detail)[:300]}{diff}")
+    skipped = len(deltas) - limit
+    return (f"({skipped} older events omitted)\n" if skipped > 0 else "") + "\n".join(lines)
