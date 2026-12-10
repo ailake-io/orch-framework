@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import re
 import os
 import shutil
 import time
@@ -34,6 +35,28 @@ class DriverResult:
     latency_ms: int = 0
     success: bool = True
     rate_limited: bool = False
+
+
+_RETRY_STATUSES = {429, 500, 502, 503, 504}
+
+
+async def _post_with_retry(client: Any, url: str, payload: dict[str, Any], headers: dict[str, str], attempts: int = 3) -> Any:
+    """POST, waiting out short rate limits (free tiers hit per-minute quotas) instead of failing the turn."""
+    for attempt in range(attempts + 1):
+        resp = await client.post(url, json=payload, headers=headers)
+        if getattr(resp, "status_code", 200) not in _RETRY_STATUSES or attempt == attempts:
+            return resp
+        delay = 2.0 ** (attempt + 1)
+        retry_after = (getattr(resp, "headers", None) or {}).get("retry-after", "")
+        hint = re.search(r'"retryDelay":\s*"(\d+(?:\.\d+)?)s"', getattr(resp, "text", "") or "")
+        try:
+            delay = float(retry_after) if retry_after else float(hint.group(1)) if hint else delay
+        except ValueError:
+            pass
+        if delay > 60:
+            return resp  # daily quota or long outage: waiting will not help
+        await asyncio.sleep(delay + 0.5)
+    return resp
 
 
 class HybridAgentDriver:
@@ -456,7 +479,7 @@ class HybridAgentDriver:
                 if provider_sort:
                     # require_parameters: only route to upstream providers that support tool calls.
                     payload["provider"] = {"sort": provider_sort, "require_parameters": True}
-                resp = await client.post(url, json=payload, headers=headers)
+                resp = await _post_with_retry(client, url, payload, headers)
                 if resp.status_code >= 400:
                     return DriverResult(
                         agent_id=agent_id,
@@ -623,7 +646,7 @@ class HybridAgentDriver:
                     "tools": tools,
                     "messages": messages,
                 }
-                resp = await client.post("https://api.anthropic.com/v1/messages", json=payload, headers=headers)
+                resp = await _post_with_retry(client, "https://api.anthropic.com/v1/messages", payload, headers)
                 if resp.status_code >= 400:
                     return DriverResult(
                         agent_id, provider, "api_key", model, model,
@@ -718,7 +741,7 @@ class HybridAgentDriver:
                     "tools": [{"functionDeclarations": declarations}],
                     "contents": contents,
                 }
-                resp = await client.post(url, json=payload, headers=headers)
+                resp = await _post_with_retry(client, url, payload, headers)
                 if resp.status_code >= 400:
                     return DriverResult(
                         agent_id, provider, "api_key", model, model,

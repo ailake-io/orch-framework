@@ -279,3 +279,30 @@ def test_cli_failure_reports_error_not_prompt_echo(tmp_path):
     ))
     assert not result.success
     assert result.output_text == "Quota exceeded"
+
+
+def test_post_with_retry_waits_out_short_rate_limits(monkeypatch) -> None:
+    from orch.drivers import _post_with_retry
+
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(drivers_module.asyncio, "sleep", fake_sleep)
+
+    class Resp:
+        def __init__(self, status, text=""):
+            self.status_code, self.text, self.headers = status, text, {}
+
+    class Client:
+        def __init__(self, responses):
+            self.responses = responses
+
+        async def post(self, *_a, **_k):
+            return self.responses.pop(0)
+
+    ok = asyncio.run(_post_with_retry(Client([Resp(429, '"retryDelay": "3s"'), Resp(200)]), "u", {}, {}))
+    assert ok.status_code == 200 and sleeps == [3.5]
+    daily = asyncio.run(_post_with_retry(Client([Resp(429, '"retryDelay": "3600s"')]), "u", {}, {}))
+    assert daily.status_code == 429 and sleeps == [3.5]
