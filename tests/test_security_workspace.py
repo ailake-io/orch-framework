@@ -136,3 +136,18 @@ def test_repo_map_skips_vendor_dirs_secret_files_and_redacts(tmp_path):
     repo_map = RepoMapExtractor().build_repo_map(tmp_path)
     assert "app.js" in repo_map and "REDACTED" in repo_map
     assert "vendored" not in repo_map and "leak" not in repo_map and "huge" not in repo_map
+
+
+def test_api_workspace_edit_file_and_line_range_read(tmp_path: Path) -> None:
+    from orch.api_workspace import AgentWorkspace
+    from orch.storage import BlackboardStore
+
+    (tmp_path / "wt").mkdir()
+    (tmp_path / "wt" / "a.py").write_text("one\ntwo\nthree\n", encoding="utf-8")
+    ws = AgentWorkspace(tmp_path / "wt", "agent", BlackboardStore(tmp_path / "s.db"))
+    part = ws.invoke("read_file", {"path": "a.py", "start_line": 2, "end_line": 2})
+    assert part["content"] == "two\n" and part["total_lines"] == 3
+    assert ws.invoke("edit_file", {"path": "a.py", "old_text": "two", "new_text": "2"})["ok"]
+    assert (tmp_path / "wt" / "a.py").read_text(encoding="utf-8") == "one\n2\nthree\n"
+    missing = ws.invoke("edit_file", {"path": "a.py", "old_text": "zzz", "new_text": "x"})
+    assert not missing["ok"] and "found 0" in missing["error"]

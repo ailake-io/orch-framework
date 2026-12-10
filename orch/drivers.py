@@ -53,17 +53,37 @@ class HybridAgentDriver:
             },
             {
                 "name": "read_file",
-                "description": "Read a UTF-8 text file from the assigned worktree.",
+                "description": "Read a UTF-8 text file from the assigned worktree; use start_line/end_line "
+                "(1-based, inclusive) to read only part of a large file.",
                 "parameters": {
                     "type": "object",
-                    "properties": {"path": {"type": "string", "description": "Worktree-relative path"}},
+                    "properties": {
+                        "path": {"type": "string", "description": "Worktree-relative path"},
+                        "start_line": {"type": "integer", "minimum": 1},
+                        "end_line": {"type": "integer", "minimum": 1},
+                    },
                     "required": ["path"],
                     "additionalProperties": False,
                 },
             },
             {
+                "name": "edit_file",
+                "description": "Replace one exact occurrence of old_text with new_text in an existing file. "
+                "Prefer this over write_file for changes to existing files; include enough context to be unique.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Worktree-relative path"},
+                        "old_text": {"type": "string", "description": "Exact text to replace, occurring once"},
+                        "new_text": {"type": "string", "description": "Replacement text"},
+                    },
+                    "required": ["path", "old_text", "new_text"],
+                    "additionalProperties": False,
+                },
+            },
+            {
                 "name": "write_file",
-                "description": "Create or replace a UTF-8 text file in the assigned worktree.",
+                "description": "Create a new UTF-8 text file, or replace a whole file, in the assigned worktree.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -481,7 +501,7 @@ class HybridAgentDriver:
                     except json.JSONDecodeError:
                         arguments = {}
                     result = await asyncio.to_thread(workspace.invoke, function.get("name", ""), arguments)
-                    if function.get("name") == "write_file" and result.get("ok"):
+                    if function.get("name") in ("write_file", "edit_file") and result.get("ok"):
                         files_modified.append(result["path"])
                     messages.append(
                         {
@@ -628,7 +648,7 @@ class HybridAgentDriver:
                 results = []
                 for call in calls:
                     result = await asyncio.to_thread(workspace.invoke, call.get("name", ""), call.get("input") or {})
-                    if call.get("name") == "write_file" and result.get("ok"):
+                    if call.get("name") in ("write_file", "edit_file") and result.get("ok"):
                         files_modified.append(result["path"])
                     results.append(
                         {"type": "tool_result", "tool_use_id": call.get("id", ""), "content": json.dumps(result, ensure_ascii=False)}
@@ -736,7 +756,7 @@ class HybridAgentDriver:
                 for call in calls:
                     name = call.get("name", "")
                     result = await asyncio.to_thread(workspace.invoke, name, call.get("args") or {})
-                    if name == "write_file" and result.get("ok"):
+                    if name in ("write_file", "edit_file") and result.get("ok"):
                         files_modified.append(result["path"])
                     responses.append({"functionResponse": {"name": name, "response": result}})
                 contents.append({"role": "user", "parts": responses})
