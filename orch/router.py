@@ -254,6 +254,12 @@ class OrchestratorEngine:
             outcomes.append(outcome)
             if outcome is None and node.status == "MERGE_READY":
                 base_branch = node.branch
+            else:
+                # Later agents build on this one's work; running them on a failed base wastes calls.
+                for skipped in nodes[len(outcomes):]:
+                    skipped.status = "SKIPPED"
+                    skipped.last_error = f"Skipped because {node.agent_id} failed"
+                break
         # The last passing agent's branch holds every earlier agent's work too.
         self.final_branch = base_branch
         failures: list[str] = []
