@@ -120,6 +120,7 @@ def test_anthropic_api_tool_loop_writes_to_worktree(monkeypatch, tmp_path: Path)
     assert result.files_modified == ["src/generated.py"]
     assert (worktree / "src/generated.py").read_text(encoding="utf-8") == "VALUE = 2\n"
     assert clients[0].calls[0]["headers"]["x-api-key"] == "test-key"
+    assert clients[0].calls[0]["payload"]["system"][0]["cache_control"] == {"type": "ephemeral"}
 
 
 def test_gemini_api_tool_loop_writes_to_worktree(monkeypatch, tmp_path: Path) -> None:
@@ -278,3 +279,193 @@ def test_cli_failure_reports_error_not_prompt_echo(tmp_path):
     ))
     assert not result.success
     assert result.output_text == "Quota exceeded"
+
+
+def test_post_with_retry_waits_out_short_rate_limits(monkeypatch) -> None:
+    from orch.drivers import _post_with_retry
+
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(drivers_module.asyncio, "sleep", fake_sleep)
+
+    class Resp:
+        def __init__(self, status, text=""):
+            self.status_code, self.text, self.headers = status, text, {}
+
+    class Client:
+        def __init__(self, responses):
+            self.responses = responses
+
+        async def post(self, *_a, **_k):
+            return self.responses.pop(0)
+
+    ok = asyncio.run(_post_with_retry(Client([Resp(429, '"retryDelay": "3s"'), Resp(200)]), "u", {}, {}))
+    assert ok.status_code == 200 and sleeps == [3.5]
+    daily = asyncio.run(_post_with_retry(Client([Resp(429, '"retryDelay": "3600s"')]), "u", {}, {}))
+    assert daily.status_code == 429 and sleeps == [3.5]
+
+
+@pytest.mark.parametrize(
+    ("name", "cfg", "env", "expected_url", "auth_header"),
+    [
+        ("groq", {"base_url": "https://api.groq.com/openai/v1", "api_key_env": "MY_GROQ"}, {"MY_GROQ": "g"},
+         "https://api.groq.com/openai/v1/chat/completions", "Bearer g"),
+        ("ollama", {"base_url": "http://localhost:11434/v1"}, {}, "http://localhost:11434/v1/chat/completions", None),
+        ("mistral", {"base_url": "https://api.mistral.ai/v1"}, {"MISTRAL_API_KEY": "m"},
+         "https://api.mistral.ai/v1/chat/completions", "Bearer m"),
+    ],
+)
+def test_any_named_openai_compatible_provider(monkeypatch, tmp_path, name, cfg, env, expected_url, auth_header):
+    seen: dict[str, Any] = {}
+
+    class Client(FakeClient):
+        async def post(self, url, *, json, headers):
+            seen.update(url=url, headers=headers, payload=json)
+            return FakeResponse({"choices": [{"message": {"content": "ok"}}]})
+
+    monkeypatch.setattr(drivers_module.httpx, "AsyncClient", lambda timeout: Client(timeout, []))
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    (tmp_path / "wt").mkdir()
+    config = OrchConfig(providers={name: ProviderConfig(auth="api_key", **cfg)})
+    driver = HybridAgentDriver(config, SimpleNamespace(store=BlackboardStore(tmp_path / "s.db")))
+    result = asyncio.run(driver.execute(
+        agent_id="a", provider=name, model="m", system_prefix="s", dynamic_prompt="t", worktree_path=tmp_path / "wt",
+    ))
+    assert result.success, result.output_text
+    assert seen["url"] == expected_url
+    assert seen["headers"].get("Authorization") == auth_header
+    assert "models" not in seen["payload"]  # OpenRouter-only extension stays off other hosts
+
+
+def test_named_provider_can_speak_anthropic_protocol(monkeypatch, tmp_path):
+    seen: dict[str, Any] = {}
+
+    class Client(FakeClient):
+        async def post(self, url, *, json, headers):
+            seen.update(url=url, headers=headers)
+            return FakeResponse({"content": [{"type": "text", "text": "ok"}], "usage": {}})
+
+    monkeypatch.setattr(drivers_module.httpx, "AsyncClient", lambda timeout: Client(timeout, []))
+    monkeypatch.setenv("GATEWAY_KEY", "k")
+    (tmp_path / "wt").mkdir()
+    config = OrchConfig(providers={"corp-claude": ProviderConfig(
+        auth="api_key", api="anthropic", base_url="https://llm.corp.example", api_key_env="GATEWAY_KEY")})
+    driver = HybridAgentDriver(config, SimpleNamespace(store=BlackboardStore(tmp_path / "s.db")))
+    result = asyncio.run(driver.execute(
+        agent_id="a", provider="corp-claude", model="m", system_prefix="s", dynamic_prompt="t",
+        worktree_path=tmp_path / "wt",
+    ))
+    assert result.success
+    assert seen["url"] == "https://llm.corp.example/v1/messages" and seen["headers"]["x-api-key"] == "k"
+
+
+def test_missing_key_names_the_env_var(tmp_path):
+    (tmp_path / "wt").mkdir()
+    config = OrchConfig(providers={"together": ProviderConfig(auth="api_key", base_url="https://api.together.xyz/v1")})
+    driver = HybridAgentDriver(config, SimpleNamespace(store=BlackboardStore(tmp_path / "s.db")))
+    result = asyncio.run(driver.execute(
+        agent_id="a", provider="together", model="m", system_prefix="s", dynamic_prompt="t",
+        worktree_path=tmp_path / "wt",
+    ))
+    assert not result.success and "TOGETHER_API_KEY" in result.output_text
+    nourl = OrchConfig(providers={"acme": ProviderConfig(auth="api_key")})
+    result = asyncio.run(HybridAgentDriver(nourl, SimpleNamespace(store=BlackboardStore(tmp_path / "t.db"))).execute(
+        agent_id="a", provider="acme", model="m", system_prefix="s", dynamic_prompt="t",
+        worktree_path=tmp_path / "wt",
+    ))
+    assert not result.success and "needs base_url" in result.output_text
+
+
+def test_protocol_override_never_falls_back_to_another_vendor_url():
+    from orch.config import provider_endpoint
+
+    assert provider_endpoint("claude", ProviderConfig(api="openai"))[1] == ""
+    assert provider_endpoint("claude", None)[1] == "https://api.anthropic.com"
+    assert provider_endpoint("openrouter", None)[1] == "https://openrouter.ai/api/v1"
+    assert provider_endpoint("codex", None)[1] == "https://api.openai.com/v1"
+
+
+def _text_reply(text: str) -> dict[str, Any]:
+    return {"choices": [{"message": {"content": text}}], "usage": {"prompt_tokens": 5, "completion_tokens": 3}}
+
+
+REPLY = """Sure.
+=== EDIT calc.py ===
+<<<<<<< OLD
+def add(a, b):
+    return a + b
+=======
+def add(a, b):
+    return a + b
+
+
+def multiply(a, b):
+    return a * b
+>>>>>>> NEW
+=== FILE test_mul.py ===
+from calc import multiply
+=== END ===
+=== FILE calc.py ===
+overwrite attempt
+=== END ===
+Added multiply and a test."""
+
+
+def _text_driver(tmp_path, tools: bool):
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    (wt / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    config = OrchConfig(providers={"local": ProviderConfig(
+        auth="api_key", base_url="http://localhost:9/v1", tools=tools)})
+    return HybridAgentDriver(config, SimpleNamespace(store=BlackboardStore(tmp_path / "s.db"))), wt
+
+
+def test_text_protocol_applies_edits_for_models_without_tools(monkeypatch, tmp_path):
+    clients = install_fake_client(monkeypatch, [_text_reply(REPLY)])
+    driver, wt = _text_driver(tmp_path, tools=False)
+    result = asyncio.run(driver.execute(
+        agent_id="a", provider="local", model="m", system_prefix="s", dynamic_prompt="add multiply", worktree_path=wt,
+    ))
+    assert result.success
+    assert "def multiply(a, b):" in (wt / "calc.py").read_text(encoding="utf-8")
+    assert (wt / "test_mul.py").read_text(encoding="utf-8") == "from calc import multiply\n"
+    assert result.files_modified == ["calc.py", "test_mul.py"]
+    assert "calc.py: exists; use an EDIT block" in result.output_text
+    sent = clients[0].calls[0]["payload"]
+    assert "tools" not in sent and "def add(a, b)" in sent["messages"][1]["content"]
+
+
+def test_tool_rejection_falls_back_to_text_protocol(monkeypatch, tmp_path):
+    class Rejecting(FakeResponse):
+        status_code = 400
+        text = '{"error": "model does not support tools"}'
+
+    replies = [Rejecting({}), FakeResponse(_text_reply(REPLY))]
+
+    class Client(FakeClient):
+        async def post(self, _url, *, json, headers):
+            return replies.pop(0)
+
+    monkeypatch.setattr(drivers_module.httpx, "AsyncClient", lambda timeout: Client(timeout, []))
+    driver, wt = _text_driver(tmp_path, tools=True)
+    result = asyncio.run(driver.execute(
+        agent_id="a", provider="local", model="m", system_prefix="s", dynamic_prompt="add multiply", worktree_path=wt,
+    ))
+    assert result.success and "def multiply" in (wt / "calc.py").read_text(encoding="utf-8")
+
+
+def test_file_block_never_overwrites_unreadable_existing_file(tmp_path):
+    from orch.api_workspace import AgentWorkspace
+    from orch.drivers import apply_text_edits
+
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    (wt / "big.bin").write_bytes(b"\xff\xfe" * 10)  # not UTF-8: read_file fails
+    ws = AgentWorkspace(wt, "a", BlackboardStore(tmp_path / "s.db"))
+    modified, errors = apply_text_edits(ws, "=== FILE big.bin ===\nx\n=== END ===")
+    assert modified == [] and "exists" in errors[0]
+    assert (wt / "big.bin").read_bytes() == b"\xff\xfe" * 10

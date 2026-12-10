@@ -28,6 +28,19 @@ class ProviderConfig(BaseModel):
     auth: AuthMode = "cli_login"
     binary: str | None = None
     base_url: str | None = None
+    # Wire protocol for any provider name: "openai" (Chat Completions, also OpenRouter/Ollama/vLLM/
+    # Groq/Together/DeepSeek/Mistral/Azure-compatible gateways...), "anthropic" or "gemini".
+    # Inferred from the well-known names; unknown names default to "openai".
+    api: Literal["openai", "anthropic", "gemini"] | None = None
+    # Environment variable holding the key; defaults to <NAME>_API_KEY (or the vendor's usual name).
+    api_key_env: str | None = None
+    # Any other agent CLI (aider, opencode, goose, ...): argv run in the worktree. The prompt is sent
+    # on stdin and written to a private file; placeholders {model} and {prompt_file} are substituted.
+    command: list[str] | None = None
+    # Extra environment variables passed to that CLI (e.g. its API key); others are stripped.
+    env_passthrough: list[str] = Field(default_factory=list)
+    # Set false for models without tool calling: agents then edit through a plain-text protocol.
+    tools: bool = True
     routing: str = "throughput"
     timeout_seconds: float = Field(default=120.0, gt=0)  # per HTTP request; raise for slow local models
     models: dict[str, str] = Field(default_factory=dict)
@@ -48,6 +61,9 @@ class RoutingPolicy(BaseModel):
     # Opt-in: on a CLI 429 the task (prompt + repo map) is sent to a third party, OpenRouter.
     overflow_to_openrouter: bool = False
     roles: dict[str, RoleTarget] = Field(default_factory=dict)
+    # With more than two agents, one cheap triage_router call picks which agents the goal needs
+    # so idle roles do not spend a full turn each. `orch run --roles` skips the call.
+    auto_triage: bool = True
 
 
 class SecurityConfig(BaseModel):
@@ -177,7 +193,7 @@ def sensitive_config_keys(raw: dict[str, Any]) -> list[str]:
             f"providers.{name}.{key}"
             for name, value in providers.items()
             if isinstance(value, dict)
-            for key in ("binary", "base_url")
+            for key in ("binary", "base_url", "api_key_env", "api", "command", "env_passthrough")
             if value.get(key)
         ]
     return found
@@ -293,14 +309,14 @@ def build_default_config() -> OrchConfig:
                 base_url="https://openrouter.ai/api/v1",
                 routing="throughput",
                 models={
-                    "fast": "qwen/qwen-2.5-coder-32b-instruct",
-                    "balanced": "deepseek/deepseek-v3.2",
-                    "reasoning": "deepseek/deepseek-r1",
+                    "fast": "qwen/qwen3-coder-30b-a3b-instruct",
+                    "balanced": "deepseek/deepseek-v4-flash",
+                    "reasoning": "deepseek/deepseek-v4-pro",
                 },
                 fallback_chain=[
-                    "qwen/qwen-2.5-coder-32b-instruct",
-                    "google/gemini-2.5-flash",
-                    "anthropic/claude-sonnet-4",
+                    "qwen/qwen3-coder-30b-a3b-instruct",
+                    "deepseek/deepseek-v4-flash",
+                    "google/gemini-3.5-flash-lite",
                 ],
             ),
         },
@@ -328,3 +344,35 @@ def build_default_config() -> OrchConfig:
             },
         ),
     )
+
+
+_KNOWN_APIS = {
+    "openrouter": "openai", "openai": "openai", "codex": "openai",
+    "claude": "anthropic", "anthropic": "anthropic", "gemini": "gemini",
+}
+_DEFAULT_BASE_URLS = {
+    "openrouter": "https://openrouter.ai/api/v1",
+    "openai": "https://api.openai.com/v1",
+    "anthropic": "https://api.anthropic.com",
+    "gemini": "https://generativelanguage.googleapis.com/v1beta",
+}
+_DEFAULT_KEY_ENVS = {
+    "openrouter": ("OPENROUTER_API_KEY",), "openai": ("OPENAI_API_KEY",), "codex": ("OPENAI_API_KEY",),
+    "claude": ("ANTHROPIC_API_KEY",), "anthropic": ("ANTHROPIC_API_KEY",),
+    "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+}
+
+
+def provider_endpoint(name: str, cfg: ProviderConfig | None) -> tuple[str, str, tuple[str, ...]]:
+    """(api protocol, base URL, candidate key env vars) for any provider name."""
+    api = (cfg.api if cfg else None) or _KNOWN_APIS.get(name, "openai")
+    # Unknown names need an explicit base_url: never send their key to some vendor's default endpoint.
+    # A vendor default applies only when the protocol is that name's own; otherwise (unknown name or
+    # e.g. claude with api: openai) an explicit base_url is required so no key reaches another vendor.
+    default_url = (_DEFAULT_BASE_URLS.get(name) or _DEFAULT_BASE_URLS[api]) if _KNOWN_APIS.get(name) == api else ""
+    base_url = (cfg.base_url if cfg else None) or default_url
+    if cfg and cfg.api_key_env:
+        key_envs: tuple[str, ...] = (cfg.api_key_env,)
+    else:
+        key_envs = _DEFAULT_KEY_ENVS.get(name, (f"{name.upper().replace('-', '_')}_API_KEY",))
+    return api, base_url.rstrip("/"), key_envs

@@ -34,7 +34,7 @@ O comando abre a TUI. Também é possível executar uma tarefa sem interface, ú
 orch run --headless "Corrigir a validação do endpoint de cadastro"
 ```
 
-O modo headless requer um prompt e termina com código diferente de zero se algum agente falhar. Os agentes executam em sequência (backend, frontend, worker-fast, qa conforme `routing_policy.roles`): cada um faz só a sua parte e parte da branch do anterior, então a branch do último agente contém o trabalho de todos. Para dividir uma meta em tarefas paralelas independentes, use `orch workspace plan`. A TUI mostra o status dos agentes, erros, histórico e diffs. Selecione um agente em `MERGE_READY` e use `Ctrl+M` para integrar a branch depois que o Merge Gate passar.
+O modo headless requer um prompt e termina com código diferente de zero se algum agente falhar. Os agentes executam em sequência (backend, frontend, worker-fast, qa conforme `routing_policy.roles`): cada um faz só a sua parte e parte da branch do anterior, então a branch do último agente contém o trabalho de todos. Para dividir uma meta em tarefas paralelas independentes, use `orch workspace plan`. Com mais de dois agentes, uma chamada barata ao `triage_router` escolhe só os agentes de que a meta precisa (`routing_policy.auto_triage`, padrão ligado); `--roles backend,qa` escolhe manualmente e dispensa essa chamada. Cada agente recebe o diff do anterior. Com `--headless --merge`, se todos passarem, a branch final (que contém o trabalho de todos) é integrada pelo Merge Gate. A TUI mostra o status dos agentes, erros, histórico e diffs. Selecione um agente em `MERGE_READY` e use `Ctrl+M` para integrar a branch depois que o Merge Gate passar.
 
 `deployment.worktree_pool_size` limita quantos agentes podem executar ao mesmo tempo. Uma nova tarefa para um agente que já está ativo é recusada e registrada. Os leases ficam em um SQLite do usuário (`$XDG_STATE_HOME/orch-framework/coordination.db`, ou `~/.local/state/orch-framework/coordination.db`) e usam a URL `origin` para reconhecer clones do mesmo projeto na mesma máquina e conta. Configure `ORCH_COORDINATION_DB` para apontar ambientes locais/containers ao mesmo arquivo; o Compose usa `/workspace/.orch/coordination.db`, então para compartilhar os leases com o host defina `ORCH_COORDINATION_DB="$PWD/.orch/coordination.db"` no host. `ORCH_COORDINATION_NAMESPACE` define uma identidade comum se os clones não compartilham a mesma URL `origin`. Clones em máquinas diferentes precisam de um serviço de coordenação comum; SQLite local não coordena hosts.
 
@@ -127,7 +127,47 @@ Mantenha o manifesto sem alterações entre `run`, `status`, `merge` e `recover`
 
 Para rodar só com modelos locais, aponte o provedor `openrouter` para qualquer servidor compatível com a API OpenAI, por exemplo Ollama: `base_url: "http://localhost:11434/v1"`, modelos como `qwen3:8b` e `OPENROUTER_API_KEY=ollama`. Modelos locais são lentos; aumente `providers.openrouter.timeout_seconds` (padrão 120 s por requisição). Como `base_url` redireciona prompts e a chave, ele também exige `orch trust`.
 
-Para autenticação por API, os agentes recebem ferramentas limitadas a listar, ler e escrever arquivos no próprio worktree. O jail bloqueia caminhos externos, metadados Git/Orch e arquivos de credenciais, e o redator remove segredos detectados antes de enviar conteúdo lido ao provedor. Essas ferramentas de API não executam comandos de shell; os comandos de qualidade são definidos pelo operador em `merge_gate.commands`.
+### Qualquer provedor de IA
+
+O nome do provedor em `providers` é livre. Para cada um, informe o protocolo (`api`), o endereço (`base_url`) e a variável com a chave (`api_key_env`):
+
+```yaml
+providers:
+  groq:                      # qualquer API compatível com OpenAI: Groq, Together, Mistral, DeepSeek,
+    auth: api_key            # Fireworks, xAI, vLLM, LM Studio, gateways corporativos...
+    base_url: "https://api.groq.com/openai/v1"
+    api_key_env: GROQ_API_KEY   # padrão: <NOME>_API_KEY
+    models: {fast: "llama-3.3-70b-versatile"}
+  ollama:                    # local: sem chave quando base_url é localhost
+    auth: api_key
+    base_url: "http://localhost:11434/v1"
+    timeout_seconds: 600
+    models: {fast: "qwen3:8b"}
+  corp-claude:               # gateway/proxy que fala o protocolo da Anthropic
+    auth: api_key
+    api: anthropic           # openai (padrão) | anthropic | gemini
+    base_url: "https://llm.minhaempresa.com"
+    api_key_env: CORP_LLM_KEY
+    models: {balanced: "claude-sonnet-5"}
+routing_policy:
+  roles:
+    architect_and_backend: {provider: corp-claude, tier: balanced}
+    qa_and_tests: {provider: groq, tier: fast}
+```
+
+Os nomes `claude`/`anthropic`, `gemini`, `openai`/`codex` e `openrouter` já trazem protocolo, endereço e chave padrão. Um nome novo exige `base_url`, para a chave nunca ir a um endpoint padrão por engano. Com `auth: cli_login`, qualquer nome pode usar uma das CLIs suportadas, escolhida por `api` (`anthropic` → Claude Code, `gemini` → Gemini CLI, `openai` → Codex). `orch doctor` mostra protocolo, endereço e se a chave de cada provedor configurado está definida. `base_url` e `api_key_env` exigem `orch trust`, pois decidem para onde prompts e chaves são enviados. Modelos sem suporte a chamadas de ferramentas também funcionam: com `tools: false` (ou automaticamente, quando a API recusa ferramentas) o orch envia os arquivos mais relevantes no prompt e aplica as mudanças que o modelo devolve em blocos `=== EDIT ===`/`=== FILE ===`, sempre pelo mesmo jail de caminhos; arquivos existentes só mudam por edição pontual.
+
+Qualquer outra CLI de agente (aider, opencode, goose...) entra com `command`, executado no worktree. O prompt vai por stdin e num arquivo temporário privado (`{prompt_file}`); `{model}` é substituído; `env_passthrough` lista as variáveis que a CLI pode ver (as demais são removidas). Ambos exigem `orch trust`:
+
+```yaml
+providers:
+  aider:
+    command: ["aider", "--yes-always", "--no-git", "--model", "{model}", "--message-file", "{prompt_file}"]
+    env_passthrough: [OPENAI_API_KEY]
+    models: {balanced: "gpt-5-mini"}
+```
+
+Para autenticação por API, os agentes recebem ferramentas limitadas a listar, ler (inteiro ou por intervalo de linhas), editar trechos (`edit_file`) e escrever arquivos no próprio worktree. O jail bloqueia caminhos externos, metadados Git/Orch e arquivos de credenciais, e o redator remove segredos detectados antes de enviar conteúdo lido ao provedor. Essas ferramentas de API não executam comandos de shell; os comandos de qualidade são definidos pelo operador em `merge_gate.commands`.
 
 Para autenticação por CLI, o `orch` envia apenas um ambiente reduzido ao processo filho. Claude recebe somente ferramentas de arquivo, usa `--restricted` para limitar ferramentas integradas ao diretório de trabalho e carrega apenas configurações gerenciadas e as passadas explicitamente; consulte a [referência da CLI Claude](https://code.claude.com/docs/en/cli-reference#cli-flags). Esse modo exige Claude Code v2.1.248 ou posterior e não é um sandbox do sistema operacional. Gemini usa `auto_edit` e ativa o [sandbox nativo](https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/sandbox.md) quando o executável Docker e o daemon estão acessíveis. Codex roda `codex exec` não interativo com `workspace-write`, sem aprovações, e ignora configurações do usuário ([sandbox Codex](https://developers.openai.com/codex/security)). `security.gemini_cli_sandbox` aceita `required` (padrão), `auto` ou `disabled`. O modo `required` falha fechado se Docker ou o daemon não estiver disponível; `auto` permite continuar só com as confirmações nativas da CLI. Esses controles são específicos de cada ferramenta e não formam um sandbox comum do sistema operacional. O `orch clean` lista candidatos sem apagar; `orch clean --apply` remove somente worktrees limpos, mesclados e sem lease ativo, preservando alterações e branches pendentes. As CLIs precisam oferecer as opções de isolamento usadas pelo `orch`; use `orch doctor` para conferir a instalação.
 

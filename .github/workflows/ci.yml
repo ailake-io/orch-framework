@@ -80,4 +80,4 @@ jobs:
           status=$?
           set -e
           test "$status" -eq 1
-          grep -q "OPENROUTER_API_KEY not set" /tmp/orch-smoke.log
+          grep -q "OPENROUTER_API_KEY is not set" /tmp/orch-smoke.log

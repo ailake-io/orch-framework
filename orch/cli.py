@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 from pathlib import Path
 
 import yaml
@@ -181,6 +182,14 @@ def main() -> None:
     run_p = sub.add_parser("run", help="Run a development task (TUI or one-shot --headless)")
     run_p.add_argument("prompt", nargs="?", default=None, help="Development task prompt")
     run_p.add_argument("--headless", action="store_true", help="Run one task without the TUI")
+    run_p.add_argument(
+        "--roles", default=None,
+        help="Comma-separated agent ids to run (e.g. backend,qa); skips automatic agent triage",
+    )
+    run_p.add_argument(
+        "--merge", action="store_true",
+        help="With --headless: if every agent passes, merge the final branch (it holds all agents' work)",
+    )
 
     workspace_p = sub.add_parser("workspace", help="Coordinate a dependency graph across Git repositories")
     workspace_sub = workspace_p.add_subparsers(dest="workspace_command", required=True)
@@ -232,7 +241,22 @@ def main() -> None:
         return
 
     if args.command == "doctor":
-        print(json.dumps(detect_environment(), indent=2))
+        report = detect_environment()
+        try:
+            cfg = load_config(repo_root)
+        except Exception as exc:  # untrusted or invalid config: still report the environment
+            report["config_error"] = {"detail": str(exc)}
+        else:
+            from orch.config import provider_endpoint
+
+            for name, prov in cfg.providers.items():
+                api, base_url, key_envs = provider_endpoint(name, prov)
+                entry = report.setdefault(name, {})
+                entry.update({
+                    "auth": prov.auth, "api": api, "base_url": base_url, "api_key_env": key_envs[0],
+                    "api_key_set": any(os.getenv(v) for v in key_envs), "models": prov.models,
+                })
+        print(json.dumps(report, indent=2))
         return
 
     if args.command == "clean":
@@ -325,12 +349,18 @@ def main() -> None:
         engine.start_services()
         exit_code = 0
         try:
-            failures = asyncio.run(engine.dispatch_prompt(prompt))
+            roles = [r.strip() for r in args.roles.split(",") if r.strip()] if args.roles else None
+            failures = asyncio.run(engine.dispatch_prompt(prompt, roles=roles))
             if failures:
                 exit_code = 1
                 print("Task failed for one or more agents:")
                 for failure in failures:
                     print(f"  - {failure}")
+            elif args.merge and engine.final_branch:
+                merged, message = asyncio.run(engine.wt_manager.merge_branch(engine.final_branch))
+                print(message)
+                if not merged:
+                    exit_code = 1
             print(HistoryReporter(engine.store).export_changelog(fmt="md"))
         finally:
             engine.stop_services()
