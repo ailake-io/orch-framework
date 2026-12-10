@@ -378,3 +378,12 @@ def test_missing_key_names_the_env_var(tmp_path):
         worktree_path=tmp_path / "wt",
     ))
     assert not result.success and "needs base_url" in result.output_text
+
+
+def test_protocol_override_never_falls_back_to_another_vendor_url():
+    from orch.config import provider_endpoint
+
+    assert provider_endpoint("claude", ProviderConfig(api="openai"))[1] == ""
+    assert provider_endpoint("claude", None)[1] == "https://api.anthropic.com"
+    assert provider_endpoint("openrouter", None)[1] == "https://openrouter.ai/api/v1"
+    assert provider_endpoint("codex", None)[1] == "https://api.openai.com/v1"

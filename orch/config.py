@@ -186,7 +186,7 @@ def sensitive_config_keys(raw: dict[str, Any]) -> list[str]:
             f"providers.{name}.{key}"
             for name, value in providers.items()
             if isinstance(value, dict)
-            for key in ("binary", "base_url", "api_key_env")
+            for key in ("binary", "base_url", "api_key_env", "api")
             if value.get(key)
         ]
     return found
@@ -360,9 +360,10 @@ def provider_endpoint(name: str, cfg: ProviderConfig | None) -> tuple[str, str, 
     """(api protocol, base URL, candidate key env vars) for any provider name."""
     api = (cfg.api if cfg else None) or _KNOWN_APIS.get(name, "openai")
     # Unknown names need an explicit base_url: never send their key to some vendor's default endpoint.
-    base_url = (cfg.base_url if cfg else None) or _DEFAULT_BASE_URLS.get(name) or (
-        _DEFAULT_BASE_URLS[api] if name in _KNOWN_APIS else ""
-    )
+    # A vendor default applies only when the protocol is that name's own; otherwise (unknown name or
+    # e.g. claude with api: openai) an explicit base_url is required so no key reaches another vendor.
+    default_url = (_DEFAULT_BASE_URLS.get(name) or _DEFAULT_BASE_URLS[api]) if _KNOWN_APIS.get(name) == api else ""
+    base_url = (cfg.base_url if cfg else None) or default_url
     if cfg and cfg.api_key_env:
         key_envs: tuple[str, ...] = (cfg.api_key_env,)
     else:
