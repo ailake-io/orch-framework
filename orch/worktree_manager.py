@@ -159,7 +159,7 @@ class WorktreeManager:
 
         code, untracked, err = await self._git(
             "ls-files", "--others", "--exclude-standard", "-z", "--", ".",
-            ":!.mcp.json", ":!.gemini/settings.json", ":!.codex/config.toml", ":!.orch_agent_meta.json",
+            ":!.mcp.json", ":!.gemini/settings.json", ":!.codex/config.toml", ":!.orch_agent_meta.json", ":!*__pycache__*", ":!*.pyc",
             cwd=worktree,
         )
         if code != 0:
@@ -395,7 +395,7 @@ class WorktreeManager:
     ) -> str:
         env = self.agent_git_env(slot.assigned_agent or slot.slot_id, provider, routed_model)
         code, _, err = await self._git(
-            "add", "-A", "--", ".", ":!.mcp.json", ":!.gemini/settings.json", ":!.codex/config.toml", ":!.orch_agent_meta.json",
+            "add", "-A", "--", ".", ":!.mcp.json", ":!.gemini/settings.json", ":!.codex/config.toml", ":!.orch_agent_meta.json", ":!*__pycache__*", ":!*.pyc",
             cwd=slot.path, env=env,
         )
         if code != 0:
