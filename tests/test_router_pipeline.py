@@ -32,6 +32,9 @@ def test_dispatch_chains_agents_and_retries_failed_gate(tmp_path: Path) -> None:
         async def run_quality_checks(self, branch):
             return next(gates), "pytest: 1 failed"
 
+        async def get_branch_diff(self, branch):
+            return f"+def multiply():  # from {branch}"
+
     engine.driver = Driver()
     engine.wt_manager = Manager()
     bases: list[str | None] = []
@@ -48,6 +51,8 @@ def test_dispatch_chains_agents_and_retries_failed_gate(tmp_path: Path) -> None:
     assert bases == [None] + [f"ai/{a}" for a in list(engine.agents)[:-1]]
     assert prompts[1][0] == first and "MERGE GATE FAILED" in prompts[1][1]
     assert all(node.status == "MERGE_READY" for node in engine.agents.values())
+    assert "+def multiply():  # from ai/backend" in prompts[-1][1]
+    assert "CHANGES BY EARLIER AGENTS" not in prompts[0][1]
     assert engine.final_branch == f"ai/{list(engine.agents)[-1]}"
 
 
