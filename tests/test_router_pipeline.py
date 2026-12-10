@@ -75,6 +75,7 @@ def test_triage_skips_agents_the_goal_does_not_need(tmp_path: Path) -> None:
 
     async def turn(node, *args, **kwargs):
         ran.append(node.agent_id)
+        node.status = "MERGE_READY"
 
     engine.driver = Driver()
     engine.run_agent_turn = turn
@@ -153,3 +154,21 @@ def test_agent_may_declare_no_changes_needed(tmp_path: Path) -> None:
     engine.wt_manager = Manager()
     assert asyncio.run(engine.dispatch_prompt("add multiply")) == []
     assert list(engine.agents.values())[0].status == "MERGE_READY"
+
+
+def test_pipeline_stops_at_first_failed_agent(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    roles = {r: {"provider": "openrouter", "tier": "fast"} for r in ("architect_and_backend", "qa_and_tests")}
+    engine = OrchestratorEngine(tmp_path, OrchConfig(routing_policy={"roles": roles, "auto_triage": False}))
+    ran: list[str] = []
+
+    async def turn(node, *args, **kwargs):
+        ran.append(node.agent_id)
+        node.status = "ERROR"
+        return "boom"
+
+    engine.run_agent_turn = turn
+    failures = asyncio.run(engine.dispatch_prompt("add multiply"))
+    first, second = list(engine.agents.values())
+    assert ran == [first.agent_id] and failures == [f"{first.agent_id}: boom"]
+    assert second.status == "SKIPPED" and engine.final_branch is None
