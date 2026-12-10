@@ -234,7 +234,7 @@ def test_generic_agent_cli_runs_configured_command(tmp_path, monkeypatch):
         f"#!{sys.executable}\nimport os, sys, pathlib\n"
         "prompt = sys.stdin.read()\n"
         "assert pathlib.Path(sys.argv[2]).read_text() == prompt\n"
-        "pathlib.Path('out.txt').write_text(sys.argv[1] + ' ' + os.environ.get('MY_AGENT_KEY', ''))\n"
+        "pathlib.Path('out.txt').write_text(sys.argv[1] + ' ' + os.environ.get('MY_AGENT_KEY', '') + ' ' + os.environ.get('FIXED', ''))\n"
         "print('edited out.txt')\n",
         encoding="utf-8",
     )
@@ -244,12 +244,12 @@ def test_generic_agent_cli_runs_configured_command(tmp_path, monkeypatch):
     wt = tmp_path / "wt"
     wt.mkdir()
     config = OrchConfig(providers={"aider": ProviderConfig(
-        auth="cli_login", command=[str(fake), "{model}", "{prompt_file}"], env_passthrough=["MY_AGENT_KEY"])})
+        auth="cli_login", command=[str(fake), "{model}", "{prompt_file}"], env_passthrough=["MY_AGENT_KEY"], env={"FIXED": "v"})})
     result = asyncio.run(HybridAgentDriver(config, mcp_server=None).execute(  # type: ignore[arg-type]
         agent_id="a", provider="aider", model="gpt-x", system_prefix="sys", dynamic_prompt="task", worktree_path=wt,
     ))
     assert result.success and result.output_text == "edited out.txt"
-    assert (wt / "out.txt").read_text() == "gpt-x k1"
+    assert (wt / "out.txt").read_text() == "gpt-x k1 v"
     assert not list(Path(tempfile.gettempdir()).glob("orch-prompt-*"))
 
 

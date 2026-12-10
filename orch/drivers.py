@@ -241,6 +241,7 @@ class HybridAgentDriver:
             for name in prov_cfg.env_passthrough:
                 if os.getenv(name):
                     env[name] = os.environ[name]
+            env.update(prov_cfg.env)
             fd, raw_path = tempfile.mkstemp(prefix="orch-prompt-", suffix=".md")  # 0600, outside worktree
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(prompt)

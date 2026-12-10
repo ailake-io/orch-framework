@@ -39,6 +39,7 @@ class ProviderConfig(BaseModel):
     command: list[str] | None = None
     # Extra environment variables passed to that CLI (e.g. its API key); others are stripped.
     env_passthrough: list[str] = Field(default_factory=list)
+    env: dict[str, str] = Field(default_factory=dict)  # fixed vars for command providers (e.g. tool permissions)
     # Set false for models without tool calling: agents then edit through a plain-text protocol.
     tools: bool = True
     routing: str = "throughput"
@@ -193,7 +194,7 @@ def sensitive_config_keys(raw: dict[str, Any]) -> list[str]:
             f"providers.{name}.{key}"
             for name, value in providers.items()
             if isinstance(value, dict)
-            for key in ("binary", "base_url", "api_key_env", "api", "command", "env_passthrough")
+            for key in ("binary", "base_url", "api_key_env", "api", "command", "env_passthrough", "env")
             if value.get(key)
         ]
     return found
