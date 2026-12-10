@@ -48,6 +48,7 @@ def test_dispatch_chains_agents_and_retries_failed_gate(tmp_path: Path) -> None:
     assert bases == [None] + [f"ai/{a}" for a in list(engine.agents)[:-1]]
     assert prompts[1][0] == first and "MERGE GATE FAILED" in prompts[1][1]
     assert all(node.status == "MERGE_READY" for node in engine.agents.values())
+    assert engine.final_branch == f"ai/{list(engine.agents)[-1]}"
 
 
 def test_triage_skips_agents_the_goal_does_not_need(tmp_path: Path) -> None:

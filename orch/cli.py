@@ -185,6 +185,10 @@ def main() -> None:
         "--roles", default=None,
         help="Comma-separated agent ids to run (e.g. backend,qa); skips automatic agent triage",
     )
+    run_p.add_argument(
+        "--merge", action="store_true",
+        help="With --headless: if every agent passes, merge the final branch (it holds all agents' work)",
+    )
 
     workspace_p = sub.add_parser("workspace", help="Coordinate a dependency graph across Git repositories")
     workspace_sub = workspace_p.add_subparsers(dest="workspace_command", required=True)
@@ -336,6 +340,11 @@ def main() -> None:
                 print("Task failed for one or more agents:")
                 for failure in failures:
                     print(f"  - {failure}")
+            elif args.merge and engine.final_branch:
+                merged, message = asyncio.run(engine.wt_manager.merge_branch(engine.final_branch))
+                print(message)
+                if not merged:
+                    exit_code = 1
             print(HistoryReporter(engine.store).export_changelog(fmt="md"))
         finally:
             engine.stop_services()

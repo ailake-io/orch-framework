@@ -88,6 +88,7 @@ class OrchestratorEngine:
         self.repo_mapper = RepoMapExtractor()
         self.agents: dict[str, TaskNode] = {}
         self._active_agents: set[str] = set()
+        self.final_branch: str | None = None
         self._worktree_semaphore = asyncio.Semaphore(max(1, config.deployment.worktree_pool_size))
         self._init_default_agents()
 
@@ -240,6 +241,8 @@ class OrchestratorEngine:
             outcomes.append(outcome)
             if outcome is None and node.status == "MERGE_READY":
                 base_branch = node.branch
+        # The last passing agent's branch holds every earlier agent's work too.
+        self.final_branch = base_branch
         failures: list[str] = []
         for node, outcome in zip(nodes, outcomes):
             if isinstance(outcome, BaseException):
