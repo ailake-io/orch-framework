@@ -454,7 +454,8 @@ class HybridAgentDriver:
                 if models:
                     payload["models"] = models
                 if provider_sort:
-                    payload["provider"] = {"sort": provider_sort}
+                    # require_parameters: only route to upstream providers that support tool calls.
+                    payload["provider"] = {"sort": provider_sort, "require_parameters": True}
                 resp = await client.post(url, json=payload, headers=headers)
                 if resp.status_code >= 400:
                     return DriverResult(
