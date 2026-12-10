@@ -128,8 +128,8 @@ class OrchestratorEngine:
         # renewals and other agents are not stalled.
         return await asyncio.to_thread(self.blackboard.publish_event, **event)
 
-    async def _repo_map(self) -> str:
-        return await asyncio.to_thread(self.repo_mapper.build_repo_map, self.repo_root)
+    async def _repo_map(self, query: str = "") -> str:
+        return await asyncio.to_thread(self.repo_mapper.build_repo_map, self.repo_root, query=query)
 
     def _build_fixed_prefix(self, agent: TaskNode, repo_map: str) -> str:
         """Immutable prefix block designed to maximize provider prompt/prefix caching."""
@@ -182,7 +182,7 @@ class OrchestratorEngine:
             if unknown:
                 return [f"unknown agent(s) {', '.join(unknown)}; configured: {', '.join(self.agents)}"]
         try:
-            repo_map = await self._repo_map()
+            repo_map = await self._repo_map(user_prompt)
         except Exception as exc:
             message = f"Unable to build repository map: {type(exc).__name__}: {exc}"
             for node in self.agents.values():
@@ -294,7 +294,7 @@ class OrchestratorEngine:
             resume_worktree=resume_worktree,
         )
         self.agents[agent_id] = node
-        repo_map = await self._repo_map()
+        repo_map = await self._repo_map(objective)
         await self.run_agent_turn(
             node,
             repo_map=repo_map,

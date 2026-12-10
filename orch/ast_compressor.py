@@ -46,19 +46,23 @@ class RepoMapExtractor:
     MAX_FILE_BYTES = 256_000
     SOURCE_SUFFIXES = {".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".sql"}
 
-    def build_repo_map(self, root: Path, max_files: int = 80) -> str:
+    MAX_SCANNED_FILES = 3000
+
+    def build_repo_map(self, root: Path, max_files: int = 80, query: str = "", max_chars: int = 24_000) -> str:
+        """Signature map of the repo, most relevant files to `query` first, capped by size."""
         from orch.security import PathJail, SecretRedactor, SecurityViolationError
 
         jail = PathJail(root)
-        sections: list[str] = []
-        # os.walk with in-place pruning never descends into node_modules/.venv/etc.;
-        # rglob("*") walked and sorted the whole tree before filtering.
+        candidates: list[tuple[str, str]] = []
+        scanned = 0
+        # os.walk with in-place pruning never descends into node_modules/.venv/etc.
         for parent, dirs, files in os.walk(root):
             dirs[:] = sorted(d for d in dirs if d not in self.IGNORE_DIRS and not d.startswith("."))
             for name in sorted(files):
                 path = Path(parent) / name
                 if path.suffix not in self.SOURCE_SUFFIXES or path.is_symlink():
                     continue
+                scanned += 1
                 try:
                     jail.resolve_safe(path)  # skips secrets.py-like credential files and blocked dirs
                     if path.stat().st_size > self.MAX_FILE_BYTES:
@@ -72,11 +76,27 @@ class RepoMapExtractor:
                     else self.extract_generic_signatures(content)
                 )
                 if sigs:
-                    sections.append(f"{path.relative_to(root).as_posix()}:\n" + "\n".join(sigs))
-                    if len(sections) >= max_files:
-                        break
-            if len(sections) >= max_files:
+                    candidates.append((path.relative_to(root).as_posix(), "\n".join(sigs)))
+                if scanned >= self.MAX_SCANNED_FILES:
+                    break
+            if scanned >= self.MAX_SCANNED_FILES:
                 break
+
+        # ponytail: keyword overlap ranking; swap for embeddings if large repos still miss files.
+        words = {w for w in re.findall(r"[a-z0-9_]{3,}", query.lower())}
+        def score(item: tuple[str, str]) -> int:
+            haystack = f"{item[0]} {item[1]}".lower()
+            return sum(1 for w in words if w in haystack)
+        if words:
+            candidates.sort(key=score, reverse=True)  # stable: ties keep path order
+        sections: list[str] = []
+        used = 0
+        for rel, sigs in candidates[:max_files]:
+            section = f"{rel}:\n{sigs}"
+            if used + len(section) > max_chars and sections:
+                break
+            sections.append(section)
+            used += len(section) + 2
 
         repo_map = "\n\n".join(sections) if sections else "(empty repository map)"
         # Signatures can embed default values (e.g. api_key="..."); never ship those to providers.

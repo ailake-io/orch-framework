@@ -151,3 +151,14 @@ def test_api_workspace_edit_file_and_line_range_read(tmp_path: Path) -> None:
     assert (tmp_path / "wt" / "a.py").read_text(encoding="utf-8") == "one\n2\nthree\n"
     missing = ws.invoke("edit_file", {"path": "a.py", "old_text": "zzz", "new_text": "x"})
     assert not missing["ok"] and "found 0" in missing["error"]
+
+
+def test_repo_map_ranks_files_by_goal_and_caps_size(tmp_path):
+    from orch.ast_compressor import RepoMapExtractor
+
+    for i in range(30):
+        (tmp_path / f"a{i:02d}.py").write_text(f"def helper_{i}():\n    pass\n", encoding="utf-8")
+    (tmp_path / "zz_billing.py").write_text("def charge_invoice():\n    pass\n", encoding="utf-8")
+    repo_map = RepoMapExtractor().build_repo_map(tmp_path, query="Fix invoice charge rounding", max_chars=200)
+    assert repo_map.startswith("zz_billing.py")
+    assert len(repo_map) < 300
