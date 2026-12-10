@@ -155,7 +155,17 @@ routing_policy:
     qa_and_tests: {provider: groq, tier: fast}
 ```
 
-Os nomes `claude`/`anthropic`, `gemini`, `openai`/`codex` e `openrouter` já trazem protocolo, endereço e chave padrão. Um nome novo exige `base_url`, para a chave nunca ir a um endpoint padrão por engano. Com `auth: cli_login`, qualquer nome pode usar uma das CLIs suportadas, escolhida por `api` (`anthropic` → Claude Code, `gemini` → Gemini CLI, `openai` → Codex). `orch doctor` mostra protocolo, endereço e se a chave de cada provedor configurado está definida. `base_url` e `api_key_env` exigem `orch trust`, pois decidem para onde prompts e chaves são enviados. Os agentes precisam de um modelo com suporte a chamadas de ferramentas (tool calling).
+Os nomes `claude`/`anthropic`, `gemini`, `openai`/`codex` e `openrouter` já trazem protocolo, endereço e chave padrão. Um nome novo exige `base_url`, para a chave nunca ir a um endpoint padrão por engano. Com `auth: cli_login`, qualquer nome pode usar uma das CLIs suportadas, escolhida por `api` (`anthropic` → Claude Code, `gemini` → Gemini CLI, `openai` → Codex). `orch doctor` mostra protocolo, endereço e se a chave de cada provedor configurado está definida. `base_url` e `api_key_env` exigem `orch trust`, pois decidem para onde prompts e chaves são enviados. Modelos sem suporte a chamadas de ferramentas também funcionam: com `tools: false` (ou automaticamente, quando a API recusa ferramentas) o orch envia os arquivos mais relevantes no prompt e aplica as mudanças que o modelo devolve em blocos `=== EDIT ===`/`=== FILE ===`, sempre pelo mesmo jail de caminhos; arquivos existentes só mudam por edição pontual.
+
+Qualquer outra CLI de agente (aider, opencode, goose...) entra com `command`, executado no worktree. O prompt vai por stdin e num arquivo temporário privado (`{prompt_file}`); `{model}` é substituído; `env_passthrough` lista as variáveis que a CLI pode ver (as demais são removidas). Ambos exigem `orch trust`:
+
+```yaml
+providers:
+  aider:
+    command: ["aider", "--yes-always", "--no-git", "--model", "{model}", "--message-file", "{prompt_file}"]
+    env_passthrough: [OPENAI_API_KEY]
+    models: {balanced: "gpt-5-mini"}
+```
 
 Para autenticação por API, os agentes recebem ferramentas limitadas a listar, ler (inteiro ou por intervalo de linhas), editar trechos (`edit_file`) e escrever arquivos no próprio worktree. O jail bloqueia caminhos externos, metadados Git/Orch e arquivos de credenciais, e o redator remove segredos detectados antes de enviar conteúdo lido ao provedor. Essas ferramentas de API não executam comandos de shell; os comandos de qualidade são definidos pelo operador em `merge_gate.commands`.
 

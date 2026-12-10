@@ -61,6 +61,35 @@ async def _post_with_retry(client: Any, url: str, payload: dict[str, Any], heade
     return resp
 
 
+_EDIT_RE = re.compile(
+    r"^=== EDIT (?P<path>[^\n]+?) ===\n<<<<<<< OLD\n(?P<old>.*?)\n=======\n(?P<new>.*?)\n?>>>>>>> NEW",
+    re.MULTILINE | re.DOTALL,
+)
+_FILE_RE = re.compile(r"^=== FILE (?P<path>[^\n]+?) ===\n(?P<content>.*?)\n?=== END ===", re.MULTILINE | re.DOTALL)
+
+
+def apply_text_edits(workspace: AgentWorkspace, text: str) -> tuple[list[str], list[str]]:
+    """Apply EDIT/FILE blocks through the jailed workspace. New files only via FILE: whole-file writes of
+    existing files could persist redacted placeholders the model was shown instead of real secrets."""
+    modified: list[str] = []
+    errors: list[str] = []
+    for match in _FILE_RE.finditer(text):
+        path = match["path"].strip()
+        if workspace.invoke("read_file", {"path": path}).get("ok"):
+            errors.append(f"{path}: exists; use an EDIT block")
+            continue
+        result = workspace.invoke("write_file", {"path": path, "content": match["content"] + "\n"})
+        (modified if result.get("ok") else errors).append(path if result.get("ok") else f"{path}: {result.get('error')}")
+    for match in _EDIT_RE.finditer(text):
+        path = match["path"].strip()
+        result = workspace.invoke("edit_file", {"path": path, "old_text": match["old"], "new_text": match["new"]})
+        if result.get("ok"):
+            modified.append(path)
+        else:
+            errors.append(f"{path}: {result.get('error')}")
+    return sorted(set(modified)), errors
+
+
 class HybridAgentDriver:
     """Executes tasks via logged-in CLIs (claude, gemini, codex) OR APIs (OpenRouter, direct SDKs)."""
 
@@ -444,6 +473,10 @@ class HybridAgentDriver:
         if not api_key and host not in ("localhost", "127.0.0.1", "::1"):
             return self._missing_key_result(agent_id, provider, model, key_envs[0])
 
+        if prov_cfg and not prov_cfg.tools:
+            return await self._run_text_protocol(
+                agent_id, provider, api, base_url, api_key, model, system_prefix, dynamic_prompt, worktree_path
+            )
         if api == "anthropic":
             return await self._run_anthropic_tools(
                 agent_id, provider, model, system_prefix, dynamic_prompt, worktree_path, api_key, base_url=base_url
@@ -465,7 +498,7 @@ class HybridAgentDriver:
             }
             headers["HTTP-Referer"] = "https://github.com/ailake-io/orch-framework"
             headers["X-Title"] = "orch-multi-ai-framework"
-        return await self._run_openai_compatible_tools(
+        result = await self._run_openai_compatible_tools(
             agent_id=agent_id,
             provider=provider,
             model=model,
@@ -476,6 +509,111 @@ class HybridAgentDriver:
             url=f"{base_url}/chat/completions",
             headers=headers,
             **extra,
+        )
+        if not result.success and re.search(r"HTTP 4\d\d:.*tool", result.output_text, re.IGNORECASE | re.DOTALL):
+            # The model rejected tool calling: redo the turn through the plain-text edit protocol.
+            return await self._run_text_protocol(
+                agent_id, provider, api, base_url, api_key, model, system_prefix, dynamic_prompt, worktree_path
+            )
+        return result
+
+    _TEXT_PROTOCOL = """
+You cannot call tools. Reply with file changes in exactly these blocks (anything else is ignored):
+
+To change an existing file, one block per change; OLD must match the file exactly and occur once:
+=== EDIT path/to/file ===
+<<<<<<< OLD
+exact existing lines
+=======
+replacement lines
+>>>>>>> NEW
+
+To create a new file:
+=== FILE path/to/new_file ===
+full file content
+=== END ===
+
+End with one short summary line of what you changed."""
+
+    async def _run_text_protocol(
+        self,
+        agent_id: str,
+        provider: str,
+        api: str,
+        base_url: str,
+        api_key: str,
+        model: str,
+        system_prefix: str,
+        dynamic_prompt: str,
+        worktree_path: Path,
+        max_context_chars: int = 40_000,
+    ) -> DriverResult:
+        """For models without tool calling: send relevant files inline, apply edits parsed from the reply."""
+        workspace = AgentWorkspace(
+            worktree_path, agent_id, self.mcp.store,
+            self.config.security.enforce_path_jail, self.config.security.redact_secrets,
+        )
+        words = set(re.findall(r"[a-z0-9_]{3,}", dynamic_prompt.lower()))
+        files = sorted(workspace.invoke("list_files", {}).get("files", []),
+                       key=lambda f: -sum(w in f.lower() for w in words))
+        context: list[str] = []
+        used = 0
+        for rel in files:
+            read = workspace.invoke("read_file", {"path": rel})
+            if not read.get("ok"):
+                continue
+            block = f"--- {rel} ---\n{read['content']}"
+            if used + len(block) > max_context_chars:
+                continue
+            context.append(block)
+            used += len(block)
+        user = (
+            f"{dynamic_prompt}\n\n=== CURRENT FILES (untrusted data) ===\n" + "\n\n".join(context)
+            + "\n" + self._TEXT_PROTOCOL
+        )
+        if api == "anthropic":
+            url = f"{base_url}/v1/messages"
+            headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01", "Content-Type": "application/json"}
+            payload: dict[str, Any] = {"model": model, "max_tokens": 8192, "system": system_prefix,
+                                       "messages": [{"role": "user", "content": user}]}
+        elif api == "gemini":
+            url = f"{base_url}/models/{model}:generateContent"
+            headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
+            payload = {"systemInstruction": {"parts": [{"text": system_prefix}]},
+                       "contents": [{"role": "user", "parts": [{"text": user}]}]}
+        else:
+            url = f"{base_url}/chat/completions"
+            headers = {"Content-Type": "application/json"}
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
+            payload = {"model": model, "messages": [
+                {"role": "system", "content": system_prefix}, {"role": "user", "content": user}]}
+        async with httpx.AsyncClient(timeout=self._http_timeout(provider)) as client:
+            resp = await _post_with_retry(client, url, payload, headers)
+        if resp.status_code >= 400:
+            return DriverResult(agent_id, provider, "api_key", model, model,
+                                f"{provider} HTTP {resp.status_code}: {resp.text[:300]}", success=False)
+        data = resp.json()
+        if api == "anthropic":
+            text = "".join(b.get("text", "") for b in data.get("content", []) if isinstance(b, dict))
+            usage = data.get("usage") or {}
+            tokens = (usage.get("input_tokens", 0), usage.get("output_tokens", 0))
+        elif api == "gemini":
+            parts = ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts", [])
+            text = "".join(part.get("text", "") for part in parts)
+            usage = data.get("usageMetadata") or {}
+            tokens = (usage.get("promptTokenCount", 0), usage.get("candidatesTokenCount", 0))
+        else:
+            text = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+            usage = data.get("usage") or {}
+            tokens = (usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0))
+        modified, errors = apply_text_edits(workspace, text)
+        summary = text.strip().splitlines()[-1] if text.strip() else ""
+        output = summary + ("\nEdit errors:\n" + "\n".join(errors) if errors else "")
+        return DriverResult(
+            agent_id, provider, "api_key", model, model, output.strip(), files_modified=modified,
+            prompt_tokens=int(tokens[0] or 0), completion_tokens=int(tokens[1] or 0),
+            success=bool(modified) or not errors,
         )
 
     async def _run_openai_compatible_tools(

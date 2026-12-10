@@ -387,3 +387,72 @@ def test_protocol_override_never_falls_back_to_another_vendor_url():
     assert provider_endpoint("claude", None)[1] == "https://api.anthropic.com"
     assert provider_endpoint("openrouter", None)[1] == "https://openrouter.ai/api/v1"
     assert provider_endpoint("codex", None)[1] == "https://api.openai.com/v1"
+
+
+def _text_reply(text: str) -> dict[str, Any]:
+    return {"choices": [{"message": {"content": text}}], "usage": {"prompt_tokens": 5, "completion_tokens": 3}}
+
+
+REPLY = """Sure.
+=== EDIT calc.py ===
+<<<<<<< OLD
+def add(a, b):
+    return a + b
+=======
+def add(a, b):
+    return a + b
+
+
+def multiply(a, b):
+    return a * b
+>>>>>>> NEW
+=== FILE test_mul.py ===
+from calc import multiply
+=== END ===
+=== FILE calc.py ===
+overwrite attempt
+=== END ===
+Added multiply and a test."""
+
+
+def _text_driver(tmp_path, tools: bool):
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    (wt / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    config = OrchConfig(providers={"local": ProviderConfig(
+        auth="api_key", base_url="http://localhost:9/v1", tools=tools)})
+    return HybridAgentDriver(config, SimpleNamespace(store=BlackboardStore(tmp_path / "s.db"))), wt
+
+
+def test_text_protocol_applies_edits_for_models_without_tools(monkeypatch, tmp_path):
+    clients = install_fake_client(monkeypatch, [_text_reply(REPLY)])
+    driver, wt = _text_driver(tmp_path, tools=False)
+    result = asyncio.run(driver.execute(
+        agent_id="a", provider="local", model="m", system_prefix="s", dynamic_prompt="add multiply", worktree_path=wt,
+    ))
+    assert result.success
+    assert "def multiply(a, b):" in (wt / "calc.py").read_text(encoding="utf-8")
+    assert (wt / "test_mul.py").read_text(encoding="utf-8") == "from calc import multiply\n"
+    assert result.files_modified == ["calc.py", "test_mul.py"]
+    assert "calc.py: exists; use an EDIT block" in result.output_text
+    sent = clients[0].calls[0]["payload"]
+    assert "tools" not in sent and "def add(a, b)" in sent["messages"][1]["content"]
+
+
+def test_tool_rejection_falls_back_to_text_protocol(monkeypatch, tmp_path):
+    class Rejecting(FakeResponse):
+        status_code = 400
+        text = '{"error": "model does not support tools"}'
+
+    replies = [Rejecting({}), FakeResponse(_text_reply(REPLY))]
+
+    class Client(FakeClient):
+        async def post(self, _url, *, json, headers):
+            return replies.pop(0)
+
+    monkeypatch.setattr(drivers_module.httpx, "AsyncClient", lambda timeout: Client(timeout, []))
+    driver, wt = _text_driver(tmp_path, tools=True)
+    result = asyncio.run(driver.execute(
+        agent_id="a", provider="local", model="m", system_prefix="s", dynamic_prompt="add multiply", worktree_path=wt,
+    ))
+    assert result.success and "def multiply" in (wt / "calc.py").read_text(encoding="utf-8")
