@@ -363,7 +363,8 @@ class HybridAgentDriver:
         stdout = out_bytes.decode("utf-8", errors="ignore")
         stderr = err_bytes.decode("utf-8", errors="ignore")
         if cli == "generic":
-            text = stdout.strip()[-4000:] or stderr.strip()[-2000:]
+            ansi = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+            text = ansi.sub("", stdout).strip()[-4000:] or ansi.sub("", stderr).strip()[-2000:]
             return DriverResult(
                 agent_id, provider, auth_mode, model, model, text,
                 success=proc.returncode == 0,

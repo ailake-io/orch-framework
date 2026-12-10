@@ -198,6 +198,8 @@ merge_gate:
 
 Os comandos configurados devem ser confiáveis, pois executam código escrito pelo agente (por exemplo `conftest.py` ou scripts do `package.json`). Por padrão o gate roda com um `HOME` temporário (`merge_gate.isolate_home: true`), o que tira do alcance `~/.ssh`, `~/.aws` e tokens das CLIs referenciados via `$HOME`; caminhos absolutos ainda são legíveis pelo seu usuário. Para isolamento real defina `merge_gate.container_image` (ex.: `python:3.12-slim`): cada comando roda via `docker run --network=none` só com o worktree montado. A imagem precisa já conter as dependências do projeto. `security.require_merge_gate: true` bloqueia integração quando uma verificação falha ou não há comandos configurados.
 
+Um agente que termina sem alterar nenhum arquivo recebe mais uma tentativa; se de novo não alterar nada e não responder `NO_CHANGES_NEEDED` (papel sem nada a fazer), o turno falha em vez de passar um branch vazio adiante.
+
 ## Docker
 
 O container é um executor de tarefa única, não um daemon. Por padrão, o Compose fixa todos os agentes no OpenRouter; defina `OPENROUTER_API_KEY` e `ORCH_PROMPT`. Para outro provedor, defina `ORCH_PINNED_PROVIDER` (`claude`, `gemini` ou `codex`) e a chave correspondente. Use `ORCH_PINNED_PROVIDER=multi` para usar as rotas de `agents.yaml` e fornecer todas as respectivas chaves.

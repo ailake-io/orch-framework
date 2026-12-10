@@ -586,6 +586,34 @@ class OrchestratorEngine:
             task_id=node.task_id,
         )
 
+        if result.success and diff_stat == "no_changes" and not continue_session:
+            # Models (free tiers especially) sometimes end the turn after exploring, without editing.
+            # Retry once; still nothing without an explicit NO_CHANGES_NEEDED means the turn failed.
+            node.status = "RETRY (no changes)"
+            retry = await self.driver.execute(
+                agent_id=node.agent_id, provider=result.provider, model=result.routed_model,
+                system_prefix=fixed_prefix,
+                dynamic_prompt=dynamic_prompt + "\n\nYour previous attempt ended without modifying any file. "
+                "Make the required changes in the worktree now. If your part truly needs no change, "
+                "reply with NO_CHANGES_NEEDED and the reason.",
+                worktree_path=slot.path, continue_session=False,
+            )
+            for attr in ("prompt_tokens", "cached_tokens", "completion_tokens", "cost_usd"):
+                setattr(result, attr, getattr(result, attr) + getattr(retry, attr))
+            result.success, result.output_text = retry.success, retry.output_text
+            result.files_modified = sorted(set(result.files_modified) | set(retry.files_modified))
+            diff_stat = await self.wt_manager.commit_agent_changes(
+                slot=slot,
+                message=f"feat({node.agent_id}): {node.objective[:60]}",
+                provider=retry.provider,
+                requested_model=retry.requested_model,
+                routed_model=retry.routed_model,
+                task_id=node.task_id,
+            )
+            if result.success and diff_stat == "no_changes" and "NO_CHANGES_NEEDED" not in result.output_text:
+                result.success = False
+                result.output_text = f"Agent made no file changes after a retry.\n{result.output_text}".strip()
+
         if result.success:
             gate_ok, gate_message = await self.wt_manager.run_quality_checks(slot.branch)
         else:
