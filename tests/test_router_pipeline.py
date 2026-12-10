@@ -104,7 +104,7 @@ def test_compact_deltas_drops_gate_logs_and_limits_events() -> None:
 def test_agent_without_changes_is_retried_then_failed(tmp_path: Path) -> None:
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     roles = {"architect_and_backend": {"provider": "openrouter", "tier": "fast"}}
-    engine = OrchestratorEngine(tmp_path, OrchConfig(routing_policy={"roles": roles, "auto_triage": False}))
+    engine = OrchestratorEngine(tmp_path, OrchConfig(routing_policy={"roles": roles, "auto_triage": False, "max_agent_retries": 0}))
     prompts: list[str] = []
 
     class Driver:
@@ -159,7 +159,8 @@ def test_agent_may_declare_no_changes_needed(tmp_path: Path) -> None:
 def test_pipeline_stops_at_first_failed_agent(tmp_path: Path) -> None:
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     roles = {r: {"provider": "openrouter", "tier": "fast"} for r in ("architect_and_backend", "qa_and_tests")}
-    engine = OrchestratorEngine(tmp_path, OrchConfig(routing_policy={"roles": roles, "auto_triage": False}))
+    engine = OrchestratorEngine(tmp_path, OrchConfig(routing_policy={"roles": roles, "auto_triage": False,
+                                                                     "max_agent_retries": 0}))
     ran: list[str] = []
 
     async def turn(node, *args, **kwargs):
@@ -172,3 +173,25 @@ def test_pipeline_stops_at_first_failed_agent(tmp_path: Path) -> None:
     first, second = list(engine.agents.values())
     assert ran == [first.agent_id] and failures == [f"{first.agent_id}: boom"]
     assert second.status == "SKIPPED" and engine.final_branch is None
+
+
+def test_failed_agent_recovers_on_its_worktree_and_pipeline_continues(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    roles = {r: {"provider": "openrouter", "tier": "fast"} for r in ("architect_and_backend", "qa_and_tests")}
+    engine = OrchestratorEngine(tmp_path, OrchConfig(routing_policy={"roles": roles, "auto_triage": False}))
+    calls: list[tuple[str, bool, str]] = []
+
+    async def turn(node, *args, extra_instruction=None, **kwargs):
+        calls.append((node.agent_id, node.resume_worktree, extra_instruction or ""))
+        if len(calls) == 1:
+            node.status, node.last_error = "ERROR", "pytest: 1 failed"
+            return node.last_error
+        node.status = "MERGE_READY"
+        return None
+
+    engine.run_agent_turn = turn
+    assert asyncio.run(engine.dispatch_prompt("add multiply")) == []
+    first, second = list(engine.agents)
+    assert [c[0] for c in calls] == [first, first, second]
+    assert calls[1][1] is True and "pytest: 1 failed" in calls[1][2]
+    assert calls[2][1] is False

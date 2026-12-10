@@ -65,6 +65,7 @@ class RoutingPolicy(BaseModel):
     # With more than two agents, one cheap triage_router call picks which agents the goal needs
     # so idle roles do not spend a full turn each. `orch run --roles` skips the call.
     auto_triage: bool = True
+    max_agent_retries: int = Field(default=1, ge=0)  # recovery runs for a failed agent before the pipeline stops
 
 
 class SecurityConfig(BaseModel):
