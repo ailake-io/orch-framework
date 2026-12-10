@@ -7,6 +7,7 @@ from urllib.parse import urlparse
 import re
 import os
 import shutil
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -143,7 +144,7 @@ class HybridAgentDriver:
         start = time.perf_counter()
 
         try:
-            if auth_mode in ("cli_login", "openrouter_cli"):
+            if auth_mode in ("cli_login", "openrouter_cli") or (prov_cfg and prov_cfg.command):
                 res = await self._run_cli_headless(
                     agent_id=agent_id,
                     provider=provider,
@@ -198,11 +199,27 @@ class HybridAgentDriver:
         env = sanitized_process_environment({"AGENT_ID": agent_id})
         or_key = os.getenv("OPENROUTER_API_KEY", "")
 
-        # Any provider name can drive one of the supported agent CLIs; `api` picks which.
-        cli = provider if provider in ("claude", "gemini", "codex") else {
-            "anthropic": "claude", "gemini": "gemini", "openai": "codex",
-        }[provider_endpoint(provider, self.config.providers.get(provider))[0]]
-        if cli == "claude":
+        prov_cfg = self.config.providers.get(provider)
+        prompt_file: Path | None = None
+        if prov_cfg and prov_cfg.command:
+            # Generic agent CLI: operator-supplied argv (trust-gated), plain-text output.
+            cli = "generic"
+            for name in prov_cfg.env_passthrough:
+                if os.getenv(name):
+                    env[name] = os.environ[name]
+            fd, raw_path = tempfile.mkstemp(prefix="orch-prompt-", suffix=".md")  # 0600, outside worktree
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(prompt)
+            prompt_file = Path(raw_path)
+            cmd = [part.replace("{model}", model).replace("{prompt_file}", raw_path) for part in prov_cfg.command]
+        else:
+            # Any provider name can drive one of the supported agent CLIs; `api` picks which.
+            cli = provider if provider in ("claude", "gemini", "codex") else {
+                "anthropic": "claude", "gemini": "gemini", "openai": "codex",
+            }[provider_endpoint(provider, prov_cfg)[0]]
+        if cli == "generic":
+            pass
+        elif cli == "claude":
             cmd = [
                 "claude", "-p", "--model", model, "--output-format", "stream-json", "--verbose",
                 "--permission-mode", "acceptEdits", "--tools", "Read,Edit,Write,Glob,Grep",
@@ -265,6 +282,8 @@ class HybridAgentDriver:
             binary = provider_config.binary
             cmd[0] = binary
         if shutil.which(binary) is None:
+            if prompt_file:
+                prompt_file.unlink(missing_ok=True)
             return DriverResult(
                 agent_id=agent_id,
                 provider=provider,
@@ -287,6 +306,8 @@ class HybridAgentDriver:
         try:
             out_bytes, err_bytes = await asyncio.wait_for(proc.communicate(prompt.encode("utf-8")), timeout=900)
         except asyncio.TimeoutError:
+            if prompt_file:
+                prompt_file.unlink(missing_ok=True)
             proc.kill()
             await proc.communicate()
             return DriverResult(
@@ -298,8 +319,17 @@ class HybridAgentDriver:
                 output_text="Provider CLI timed out after 900 seconds and was terminated.",
                 success=False,
             )
+        if prompt_file:
+            prompt_file.unlink(missing_ok=True)
         stdout = out_bytes.decode("utf-8", errors="ignore")
         stderr = err_bytes.decode("utf-8", errors="ignore")
+        if cli == "generic":
+            text = stdout.strip()[-4000:] or stderr.strip()[-2000:]
+            return DriverResult(
+                agent_id, provider, auth_mode, model, model, text,
+                success=proc.returncode == 0,
+                rate_limited="429" in stderr or "rate limit" in stderr.lower(),
+            )
 
         rate_limited = "429" in stderr or "rate limit" in stderr.lower()
         collected_text: list[str] = []

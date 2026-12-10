@@ -34,6 +34,13 @@ class ProviderConfig(BaseModel):
     api: Literal["openai", "anthropic", "gemini"] | None = None
     # Environment variable holding the key; defaults to <NAME>_API_KEY (or the vendor's usual name).
     api_key_env: str | None = None
+    # Any other agent CLI (aider, opencode, goose, ...): argv run in the worktree. The prompt is sent
+    # on stdin and written to a private file; placeholders {model} and {prompt_file} are substituted.
+    command: list[str] | None = None
+    # Extra environment variables passed to that CLI (e.g. its API key); others are stripped.
+    env_passthrough: list[str] = Field(default_factory=list)
+    # Set false for models without tool calling: agents then edit through a plain-text protocol.
+    tools: bool = True
     routing: str = "throughput"
     timeout_seconds: float = Field(default=120.0, gt=0)  # per HTTP request; raise for slow local models
     models: dict[str, str] = Field(default_factory=dict)
@@ -186,7 +193,7 @@ def sensitive_config_keys(raw: dict[str, Any]) -> list[str]:
             f"providers.{name}.{key}"
             for name, value in providers.items()
             if isinstance(value, dict)
-            for key in ("binary", "base_url", "api_key_env", "api")
+            for key in ("binary", "base_url", "api_key_env", "api", "command", "env_passthrough")
             if value.get(key)
         ]
     return found
