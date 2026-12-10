@@ -456,3 +456,16 @@ def test_tool_rejection_falls_back_to_text_protocol(monkeypatch, tmp_path):
         agent_id="a", provider="local", model="m", system_prefix="s", dynamic_prompt="add multiply", worktree_path=wt,
     ))
     assert result.success and "def multiply" in (wt / "calc.py").read_text(encoding="utf-8")
+
+
+def test_file_block_never_overwrites_unreadable_existing_file(tmp_path):
+    from orch.api_workspace import AgentWorkspace
+    from orch.drivers import apply_text_edits
+
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    (wt / "big.bin").write_bytes(b"\xff\xfe" * 10)  # not UTF-8: read_file fails
+    ws = AgentWorkspace(wt, "a", BlackboardStore(tmp_path / "s.db"))
+    modified, errors = apply_text_edits(ws, "=== FILE big.bin ===\nx\n=== END ===")
+    assert modified == [] and "exists" in errors[0]
+    assert (wt / "big.bin").read_bytes() == b"\xff\xfe" * 10

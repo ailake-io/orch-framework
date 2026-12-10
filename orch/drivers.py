@@ -75,7 +75,12 @@ def apply_text_edits(workspace: AgentWorkspace, text: str) -> tuple[list[str], l
     errors: list[str] = []
     for match in _FILE_RE.finditer(text):
         path = match["path"].strip()
-        if workspace.invoke("read_file", {"path": path}).get("ok"):
+        try:
+            exists = workspace.jail.resolve_safe(path).exists()
+        except Exception as exc:
+            errors.append(f"{path}: {exc}")
+            continue
+        if exists:
             errors.append(f"{path}: exists; use an EDIT block")
             continue
         result = workspace.invoke("write_file", {"path": path, "content": match["content"] + "\n"})
@@ -240,6 +245,10 @@ class HybridAgentDriver:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(prompt)
             prompt_file = Path(raw_path)
+            if not re.fullmatch(r"[A-Za-z0-9._:/@+][A-Za-z0-9._:/@+-]*", model):
+                prompt_file.unlink(missing_ok=True)
+                return DriverResult(agent_id, provider, auth_mode, model, model,
+                                    f"Refusing model name {model!r} for a command provider", success=False)
             cmd = [part.replace("{model}", model).replace("{prompt_file}", raw_path) for part in prov_cfg.command]
         else:
             # Any provider name can drive one of the supported agent CLIs; `api` picks which.
@@ -510,11 +519,22 @@ class HybridAgentDriver:
             headers=headers,
             **extra,
         )
-        if not result.success and re.search(r"HTTP 4\d\d:.*tool", result.output_text, re.IGNORECASE | re.DOTALL):
+        if (
+            not result.success
+            and not result.files_modified  # only when nothing ran yet: never hide earlier tool edits
+            and re.search(
+                r"HTTP 4\d\d:.*(does not support tools|tools? (?:are |is )?not supported|"
+                r"tool[ _]?(?:use|calling|calls)? (?:is )?(?:not supported|unsupported))",
+                result.output_text, re.IGNORECASE | re.DOTALL,
+            )
+        ):
             # The model rejected tool calling: redo the turn through the plain-text edit protocol.
-            return await self._run_text_protocol(
+            fallback = await self._run_text_protocol(
                 agent_id, provider, api, base_url, api_key, model, system_prefix, dynamic_prompt, worktree_path
             )
+            fallback.prompt_tokens += result.prompt_tokens
+            fallback.completion_tokens += result.completion_tokens
+            return fallback
         return result
 
     _TEXT_PROTOCOL = """
