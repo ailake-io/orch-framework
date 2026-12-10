@@ -181,6 +181,10 @@ def main() -> None:
     run_p = sub.add_parser("run", help="Run a development task (TUI or one-shot --headless)")
     run_p.add_argument("prompt", nargs="?", default=None, help="Development task prompt")
     run_p.add_argument("--headless", action="store_true", help="Run one task without the TUI")
+    run_p.add_argument(
+        "--roles", default=None,
+        help="Comma-separated agent ids to run (e.g. backend,qa); skips automatic agent triage",
+    )
 
     workspace_p = sub.add_parser("workspace", help="Coordinate a dependency graph across Git repositories")
     workspace_sub = workspace_p.add_subparsers(dest="workspace_command", required=True)
@@ -325,7 +329,8 @@ def main() -> None:
         engine.start_services()
         exit_code = 0
         try:
-            failures = asyncio.run(engine.dispatch_prompt(prompt))
+            roles = [r.strip() for r in args.roles.split(",") if r.strip()] if args.roles else None
+            failures = asyncio.run(engine.dispatch_prompt(prompt, roles=roles))
             if failures:
                 exit_code = 1
                 print("Task failed for one or more agents:")

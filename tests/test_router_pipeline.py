@@ -48,3 +48,33 @@ def test_dispatch_chains_agents_and_retries_failed_gate(tmp_path: Path) -> None:
     assert bases == [None] + [f"ai/{a}" for a in list(engine.agents)[:-1]]
     assert prompts[1][0] == first and "MERGE GATE FAILED" in prompts[1][1]
     assert all(node.status == "MERGE_READY" for node in engine.agents.values())
+
+
+def test_triage_skips_agents_the_goal_does_not_need(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    roles = {
+        r: {"provider": "openrouter", "tier": "fast"}
+        for r in ("architect_and_backend", "frontend_and_codebase_scan", "qa_and_tests")
+    }
+    engine = OrchestratorEngine(tmp_path, OrchConfig(
+        providers={"openrouter": {"auth": "api_key"}},
+        routing_policy={"roles": roles, "triage_router": {"provider": "openrouter", "tier": "fast"}},
+    ))
+    ran: list[str] = []
+
+    class Driver:
+        async def execute(self, *, agent_id, provider, model, **_):
+            text = '{"agents": ["qa", "backend"]}' if agent_id == "triage-router" else "done"
+            return DriverResult(agent_id, provider, "api_key", model, model, text)
+
+    async def turn(node, *args, **kwargs):
+        ran.append(node.agent_id)
+
+    engine.driver = Driver()
+    engine.run_agent_turn = turn
+    assert asyncio.run(engine.dispatch_prompt("fix the API")) == []
+    assert ran == ["backend", "qa"]  # configured order kept, frontend skipped
+    ran.clear()
+    assert asyncio.run(engine.dispatch_prompt("x", roles=["frontend"])) == []
+    assert ran == ["frontend"]
+    assert "unknown agent" in asyncio.run(engine.dispatch_prompt("x", roles=["nope"]))[0]

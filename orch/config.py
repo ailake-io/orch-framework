@@ -48,6 +48,9 @@ class RoutingPolicy(BaseModel):
     # Opt-in: on a CLI 429 the task (prompt + repo map) is sent to a third party, OpenRouter.
     overflow_to_openrouter: bool = False
     roles: dict[str, RoleTarget] = Field(default_factory=dict)
+    # With more than two agents, one cheap triage_router call picks which agents the goal needs
+    # so idle roles do not spend a full turn each. `orch run --roles` skips the call.
+    auto_triage: bool = True
 
 
 class SecurityConfig(BaseModel):
