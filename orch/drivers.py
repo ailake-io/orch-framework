@@ -209,6 +209,8 @@ class HybridAgentDriver:
                 # User extensions add ~4k tokens per request and inject personal instructions/hooks
                 # into agent runs; agents get only orch's prompt and tools.
                 "--extensions", "none"]
+            if continue_session:
+                cmd += ["--resume", "latest"]  # sessions are per project dir, i.e. this agent's worktree
             sandbox_mode = self.config.security.gemini_cli_sandbox
             docker_available, docker_reason = (
                 await self._docker_sandbox_available()
