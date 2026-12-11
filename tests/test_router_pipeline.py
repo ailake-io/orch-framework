@@ -187,7 +187,7 @@ def test_failed_agent_recovers_on_its_worktree_and_pipeline_continues(tmp_path: 
     async def turn(node, *args, extra_instruction=None, **kwargs):
         calls.append((node.agent_id, node.resume_worktree, extra_instruction or ""))
         if len(calls) == 1:
-            node.status, node.last_error = "ERROR", "pytest: 1 failed"
+            node.status, node.last_error = "ERROR", "pytest: 1 failed OPENAI_API_KEY=sk-abcdefghijklmnopqrstuvwxyz123456"
             return node.last_error
         node.status = "MERGE_READY"
         return None
@@ -198,3 +198,6 @@ def test_failed_agent_recovers_on_its_worktree_and_pipeline_continues(tmp_path: 
     assert [c[0] for c in calls] == [first, first, second]
     assert calls[1][1] is True and "pytest: 1 failed" in calls[1][2]
     assert calls[2][1] is False
+    engine.agents[first].status = "ERROR"  # the team status shows last_error for failed agents
+    team = engine._team_status(engine.agents[second])
+    assert "pytest: 1 failed" in team and "sk-abcdefghijklmnopqrstuvwxyz123456" not in team
