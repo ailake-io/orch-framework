@@ -73,7 +73,7 @@ def test_triage_skips_agents_the_goal_does_not_need(tmp_path: Path) -> None:
 
     class Driver:
         async def execute(self, *, agent_id, provider, model, **_):
-            text = '{"agents": ["qa", "backend"]}' if agent_id == "triage-router" else "done"
+            text = '{"agents": ["qa", "backend"]}' if agent_id == "planner" else "done"
             return DriverResult(agent_id, provider, "api_key", model, model, text)
 
     async def turn(node, *args, **kwargs):
@@ -201,3 +201,77 @@ def test_failed_agent_recovers_on_its_worktree_and_pipeline_continues(tmp_path: 
     engine.agents[first].status = "ERROR"  # the team status shows last_error for failed agents
     team = engine._team_status(engine.agents[second])
     assert "pytest: 1 failed" in team and "sk-abcdefghijklmnopqrstuvwxyz123456" not in team
+
+
+def test_planner_writes_each_agents_task_and_qa_rejection_goes_back_to_developer(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    roles = {r: {"provider": "openrouter", "tier": "fast"} for r in ("architect_and_backend", "qa_and_tests")}
+    engine = OrchestratorEngine(tmp_path, OrchConfig(
+        providers={"openrouter": {"auth": "api_key"}},
+        routing_policy={"roles": roles, "triage_router": {"provider": "openrouter", "tier": "fast"}},
+    ))
+    plan = ('{"agents": ["backend", "qa"], "tasks": {"backend": "add multiply(a, b) to calc.py", '
+            '"qa": "test multiply"}, "acceptance": ["multiply(2, 3) == 6"]}')
+    qa_replies = iter(["tests added\nREJECTED: multiply adds instead of multiplying", "all good\nAPPROVED"])
+    turns: list[tuple[str, str | None, str]] = []
+
+    class Driver:
+        async def execute(self, *, agent_id, provider, model, dynamic_prompt, **_):
+            if agent_id == "planner":
+                return DriverResult(agent_id, provider, "api_key", model, model, plan)
+            turns.append((agent_id, engine.agents[agent_id].base_branch, dynamic_prompt))
+            text = next(qa_replies) if agent_id == "qa" else "done"
+            return DriverResult(agent_id, provider, "api_key", model, model, text)
+
+    class Manager:
+        async def provision_slot(self, *, agent_id, base_branch, **_):
+            return SimpleNamespace(branch=f"ai/{agent_id}", path=tmp_path, base=base_branch)
+
+        async def commit_agent_changes(self, **_):
+            return "1 file changed"
+
+        async def run_quality_checks(self, branch):
+            return True, "ok"
+
+        async def get_branch_diff(self, branch):
+            return ""
+
+    engine.driver = Driver()
+    engine.wt_manager = Manager()
+    assert asyncio.run(engine.dispatch_prompt("add multiply")) == []
+    assert [(a, b) for a, b, _ in turns] == [
+        ("backend", None), ("qa", "ai/backend"), ("backend", "ai/qa"), ("qa", "ai/backend"),
+    ]
+    assert "add multiply(a, b) to calc.py" in turns[0][2] and "multiply(2, 3) == 6" in turns[0][2]
+    assert "APPROVED, or" in turns[1][2]
+    assert "QA REJECTED" in turns[2][2] and "adds instead of multiplying" in turns[2][2]
+    assert engine.agents["qa"].status == "MERGE_READY" and engine.final_branch == "ai/qa"
+
+
+def test_qa_rejection_that_persists_fails_the_run(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    roles = {r: {"provider": "openrouter", "tier": "fast"} for r in ("architect_and_backend", "qa_and_tests")}
+    engine = OrchestratorEngine(tmp_path, OrchConfig(routing_policy={"roles": roles, "planner": False}))
+
+    class Driver:
+        async def execute(self, *, agent_id, provider, model, **_):
+            text = "REJECTED: still wrong" if agent_id == "qa" else "done"
+            return DriverResult(agent_id, provider, "api_key", model, model, text)
+
+    class Manager:
+        async def provision_slot(self, *, agent_id, base_branch, **_):
+            return SimpleNamespace(branch=f"ai/{agent_id}", path=tmp_path, base=base_branch)
+
+        async def commit_agent_changes(self, **_):
+            return "1 file changed"
+
+        async def run_quality_checks(self, branch):
+            return True, "ok"
+
+        async def get_branch_diff(self, branch):
+            return ""
+
+    engine.driver = Driver()
+    engine.wt_manager = Manager()
+    failures = asyncio.run(engine.dispatch_prompt("add multiply"))
+    assert failures and "still wrong" in failures[0] and engine.final_branch == "ai/backend"
