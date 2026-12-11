@@ -54,6 +54,9 @@ def test_dispatch_chains_agents_and_retries_failed_gate(tmp_path: Path) -> None:
     assert "+def multiply():  # from ai/backend" in prompts[-1][1]
     assert "CHANGES BY EARLIER AGENTS" not in prompts[0][1]
     assert engine.final_branch == f"ai/{list(engine.agents)[-1]}"
+    team = prompts[-1][1].split("=== TEAM STATUS ===")[1].split("===")[0]
+    assert f'"{first}"' in team and '"MERGE_READY"' in team and '"done"' in team
+    assert f'"{list(engine.agents)[-1]}"' not in team  # an agent's own line is left out
 
 
 def test_triage_skips_agents_the_goal_does_not_need(tmp_path: Path) -> None:
