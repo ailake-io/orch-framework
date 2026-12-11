@@ -66,6 +66,8 @@ class RoutingPolicy(BaseModel):
     # so idle roles do not spend a full turn each. `orch run --roles` skips the call.
     auto_triage: bool = True
     max_agent_retries: int = Field(default=1, ge=0)  # recovery runs for a failed agent before the pipeline stops
+    planner: bool = True  # triage_router writes each agent's task and the acceptance criteria QA checks
+    max_review_rounds: int = Field(default=1, ge=0)  # QA rejection -> developer fixes -> QA re-checks
 
 
 class SecurityConfig(BaseModel):
