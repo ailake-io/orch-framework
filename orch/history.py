@@ -11,11 +11,12 @@ from orch.storage import BlackboardStore
 class HistoryReporter:
     """Queries and formats per-model development history and audit logs."""
 
-    def __init__(self, store: BlackboardStore) -> None:
+    def __init__(self, store: BlackboardStore, *, namespace: str | None = None) -> None:
         self.store = store
+        self.namespace = namespace
 
     def summarize_by_model(self) -> list[dict[str, Any]]:
-        rows = self.store.query_history(limit=2000)
+        rows = self.store.query_history(limit=2000, namespace=self.namespace)
         agg: dict[tuple[str, str], dict[str, Any]] = defaultdict(
             lambda: {
                 "provider": "",
@@ -42,7 +43,7 @@ class HistoryReporter:
         return list(agg.values())
 
     def export_changelog(self, fmt: str = "md") -> str:
-        rows = list(reversed(self.store.query_history(limit=2000)))
+        rows = list(reversed(self.store.query_history(limit=2000, namespace=self.namespace)))
         if fmt == "json":
             return json.dumps(rows, indent=2, ensure_ascii=False)
 

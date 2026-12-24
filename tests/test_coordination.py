@@ -244,6 +244,9 @@ def test_remote_coordination_service_authenticates_and_serializes_leases(tmp_pat
                     remote_namespace, "123456abcdef", {"run_id": "123456abcdef", "tasks": {"bad": 1}}, None
                 )
             assert (await service.get_workspace_state(remote_namespace, "123456abcdef"))[0] == 1
+            assert await service.get_workspace_state(remote_namespace, "123456abcdef", known_revision=1) == (1, None)
+            unchanged_hit = await service.get_workspace_state(remote_namespace, "123456abcdef", known_revision=0)
+            assert unchanged_hit is not None and unchanged_hit[0] == 1 and unchanged_hit[1] is not None
             await service.put_workspace_artifact(remote_namespace, "123456abcdef", "api", "artifacts/api/schema.yaml", b"openapi: 3.1.0\n")
             assert await service.get_workspace_artifact(remote_namespace, "123456abcdef", "api", "artifacts/api/schema.yaml") == b"openapi: 3.1.0\n"
             with pytest.raises(httpx.HTTPStatusError) as artifact_quota_error:
@@ -320,3 +323,14 @@ def test_memory_rate_limiter_matches_window_semantics() -> None:
     allowed, retry_after = limiter.allow("a", 2)
     assert not allowed and 1 <= retry_after <= 60
     assert limiter.allow("b", 2) == (True, 0)
+
+
+def test_extract_client_ip_honors_forwarded_for_only_with_trusted_proxy() -> None:
+    from orch.coordination import _extract_client_ip
+
+    # Direct connections must ignore client-supplied X-Forwarded-For to prevent rate-limit spoofing.
+    assert _extract_client_ip("198.51.100.7", "203.0.113.1", trusted_proxy=False) == "198.51.100.7"
+    # Behind a trusted proxy, pick the rightmost valid IP appended by the proxy (not spoofed left hops).
+    assert _extract_client_ip("172.18.0.2", "1.1.1.1, 203.0.113.9", trusted_proxy=True) == "203.0.113.9"
+    assert _extract_client_ip("172.18.0.2", "not-an-ip, 2001:db8::42", trusted_proxy=True) == "2001:db8::42"
+    assert _extract_client_ip("172.18.0.2", "garbage", trusted_proxy=True) == "172.18.0.2"

@@ -83,6 +83,8 @@ class WorktreeManager:
         mcp_url: str,
         resume_existing: bool = False,
         base_branch: str | None = None,
+        mcp_token: str | None = None,
+        merge_branches: list[str] | None = None,
     ) -> WorktreeSlot:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", agent_id):
             raise ValueError(f"Invalid agent ID for worktree: {agent_id!r}")
@@ -139,34 +141,89 @@ class WorktreeManager:
         if code != 0:
             raise RuntimeError(f"Unable to provision worktree '{wt_path}': {err or out}")
 
-        self._inject_mcp_configs(resolved_wt_path, mcp_url)
+        # Monorepo fan-in: combine additional prerequisite branches from the same Git repository.
+        if merge_branches and not (resolved_wt_path.exists() and resume_existing):
+            merge_env = self.agent_git_env(agent_id, provider, routed_model)
+            for extra_branch in merge_branches:
+                if extra_branch == checkout_base or extra_branch == branch_name:
+                    continue
+                valid_c, _, valid_e = await self._git("check-ref-format", "--branch", extra_branch)
+                exists_c, _, exists_e = await self._git(
+                    "show-ref", "--verify", "--quiet", f"refs/heads/{extra_branch}"
+                )
+                if valid_c != 0 or exists_c != 0:
+                    raise ValueError(f"Invalid or missing prerequisite branch '{extra_branch}': {valid_e or exists_e}")
+                anc_code, _, _ = await self._git(
+                    "merge-base", "--is-ancestor", extra_branch, "HEAD", cwd=resolved_wt_path
+                )
+                if anc_code == 0:
+                    continue
+                m_code, m_out, m_err = await self._git(
+                    "merge", "--no-ff", "--no-edit", extra_branch,
+                    "-m", f"merge: combine prerequisite {extra_branch} into {branch_name}",
+                    cwd=resolved_wt_path, env=merge_env,
+                )
+                if m_code != 0:
+                    await self._git("merge", "--abort", cwd=resolved_wt_path)
+                    raise RuntimeError(
+                        f"Unable to combine prerequisite branch '{extra_branch}' into '{branch_name}': {m_err or m_out}"
+                    )
+
+        self._inject_mcp_configs(resolved_wt_path, mcp_url, mcp_token=mcp_token)
         self._install_trailer_hook(resolved_wt_path, agent_id, provider, requested_model, routed_model, task_id)
 
         slot = WorktreeSlot(slot_id=agent_id, path=resolved_wt_path, branch=branch_name, assigned_agent=agent_id)
         self.slots.append(slot)
         return slot
 
-    async def _worktree_has_user_changes(self, worktree: Path) -> tuple[bool, str]:
-        for label, args in (
-            ("tracked working-tree changes", ("diff", "--quiet")),
-            ("staged changes", ("diff", "--cached", "--quiet")),
-        ):
-            code, _, err = await self._git(*args, cwd=worktree)
-            if code == 1:
-                return True, label
-            if code != 0:
-                raise RuntimeError(f"Unable to inspect existing worktree ({label}): {err}")
+    _IGNORED_UNTRACKED_FILES = frozenset({
+        ".mcp.json",
+        ".gemini/settings.json",
+        ".codex/config.toml",
+        ".orch_agent_meta.json",
+    })
 
-        code, untracked, err = await self._git(
-            "ls-files", "--others", "--exclude-standard", "-z", "--", ".",
-            ":!.mcp.json", ":!.gemini/settings.json", ":!.codex/config.toml", ":!.orch_agent_meta.json", ":!*__pycache__*", ":!*.pyc",
-            cwd=worktree,
+    @classmethod
+    def _is_ignored_untracked(cls, rel_path: str) -> bool:
+        if rel_path in cls._IGNORED_UNTRACKED_FILES:
+            return True
+        if rel_path.endswith(".pyc"):
+            return True
+        return "__pycache__" in rel_path.split("/")
+
+    async def _worktree_has_user_changes(self, worktree: Path) -> tuple[bool, str]:
+        code, status, err = await self._git(
+            "status", "--porcelain=v1", "-z", "--untracked-files=all", cwd=worktree
         )
         if code != 0:
-            raise RuntimeError(f"Unable to inspect untracked worktree files: {err}")
-        if untracked:
-            first_path = untracked.split("\0", 1)[0]
-            return True, f"untracked file {first_path!r}"
+            raise RuntimeError(f"Unable to inspect existing worktree: {err}")
+        if not status:
+            return False, ""
+        entries = status.split("\0")
+        idx = 0
+        staged_found = False
+        untracked_path: str | None = None
+        while idx < len(entries):
+            entry = entries[idx]
+            idx += 1
+            if not entry:
+                continue
+            xy = entry[:2]
+            path = entry[3:]
+            if xy[0] in ("R", "C") or xy[1] in ("R", "C"):
+                idx += 1  # skip original path record emitted for renames/copies
+            if xy == "??":
+                if not self._is_ignored_untracked(path) and untracked_path is None:
+                    untracked_path = path
+            else:
+                if xy[1] != " ":
+                    return True, "tracked working-tree changes"
+                if xy[0] != " ":
+                    staged_found = True
+        if staged_found:
+            return True, "staged changes"
+        if untracked_path is not None:
+            return True, f"untracked file {untracked_path!r}"
         return False, ""
 
     async def cleanup_worktrees(
@@ -276,18 +333,33 @@ class WorktreeManager:
             and isinstance(metadata.get("Runtime-File-SHA256"), dict)
         ):
             return False, "agent metadata is not a recognized orch file; preserving runtime files"
+        def _valid_headers(entry: dict[str, Any]) -> bool:
+            headers = entry.get("headers")
+            if headers is None:
+                return True
+            return (
+                isinstance(headers, dict)
+                and set(headers) == {"Authorization"}
+                and isinstance(headers["Authorization"], str)
+                and headers["Authorization"].startswith("Bearer ")
+            )
+
         expected = {
             ".mcp.json": lambda value: isinstance(value, dict)
             and isinstance(value.get("mcpServers"), dict)
             and set(value["mcpServers"]) == {"blackboard"}
             and isinstance(value["mcpServers"]["blackboard"], dict)
+            and set(value["mcpServers"]["blackboard"]) <= {"type", "url", "headers"}
             and value["mcpServers"]["blackboard"].get("type") == "http"
-            and isinstance(value["mcpServers"]["blackboard"].get("url"), str),
+            and isinstance(value["mcpServers"]["blackboard"].get("url"), str)
+            and _valid_headers(value["mcpServers"]["blackboard"]),
             ".gemini/settings.json": lambda value: isinstance(value, dict)
             and isinstance(value.get("mcpServers"), dict)
             and set(value["mcpServers"]) == {"blackboard"}
             and isinstance(value["mcpServers"]["blackboard"], dict)
-            and isinstance(value["mcpServers"]["blackboard"].get("httpUrl"), str),
+            and set(value["mcpServers"]["blackboard"]) <= {"httpUrl", "headers"}
+            and isinstance(value["mcpServers"]["blackboard"].get("httpUrl"), str)
+            and _valid_headers(value["mcpServers"]["blackboard"]),
         }
         to_remove: list[Path] = [meta_path]
         for relative, validate in expected.items():
@@ -324,7 +396,11 @@ class WorktreeManager:
                     content = codex_file.read_text(encoding="utf-8")
                 except (OSError, UnicodeError):
                     return False, "runtime file .codex/config.toml was changed; preserving it"
-                if not re.fullmatch(r'\[mcp_servers\.blackboard\]\s*url = "[^"\n]+"\s*', content):
+                if not re.fullmatch(
+                    r'\[mcp_servers\.blackboard\]\s*url = "[^"\n]+"\s*'
+                    r'(?:http_headers = \{ Authorization = "Bearer [^"\n]+" \}\s*)?',
+                    content,
+                ):
                     return False, "runtime file .codex/config.toml was changed; preserving it"
                 expected_hash = metadata["Runtime-File-SHA256"].get(".codex/config.toml")
                 if expected_hash != hashlib.sha256(codex_file.read_bytes()).hexdigest():
@@ -354,24 +430,40 @@ class WorktreeManager:
                 for relative in (".mcp.json", ".gemini/settings.json", ".codex/config.toml")
             },
         }
-        (wt_path / ".orch_agent_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        meta_file = wt_path / ".orch_agent_meta.json"
+        meta_file.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        meta_file.chmod(0o600)
 
-    def _inject_mcp_configs(self, wt_path: Path, mcp_url: str) -> None:
+    def _inject_mcp_configs(self, wt_path: Path, mcp_url: str, mcp_token: str | None = None) -> None:
+        headers = {"Authorization": f"Bearer {mcp_token}"} if mcp_token else None
+
         # 1. Claude Code (.mcp.json)
-        claude_mcp = {"mcpServers": {"blackboard": {"type": "http", "url": mcp_url}}}
-        (wt_path / ".mcp.json").write_text(json.dumps(claude_mcp, indent=2), encoding="utf-8")
+        claude_entry: dict[str, Any] = {"type": "http", "url": mcp_url}
+        if headers:
+            claude_entry["headers"] = headers
+        claude_path = wt_path / ".mcp.json"
+        claude_path.write_text(json.dumps({"mcpServers": {"blackboard": claude_entry}}, indent=2), encoding="utf-8")
+        claude_path.chmod(0o600)
 
         # 2. Gemini CLI (.gemini/settings.json)
         gemini_dir = wt_path / ".gemini"
         gemini_dir.mkdir(exist_ok=True)
-        gemini_cfg = {"mcpServers": {"blackboard": {"httpUrl": mcp_url}}}
-        (gemini_dir / "settings.json").write_text(json.dumps(gemini_cfg, indent=2), encoding="utf-8")
+        gemini_entry: dict[str, Any] = {"httpUrl": mcp_url}
+        if headers:
+            gemini_entry["headers"] = headers
+        gemini_path = gemini_dir / "settings.json"
+        gemini_path.write_text(json.dumps({"mcpServers": {"blackboard": gemini_entry}}, indent=2), encoding="utf-8")
+        gemini_path.chmod(0o600)
 
         # 3. Codex CLI (.codex/config.toml)
         codex_dir = wt_path / ".codex"
         codex_dir.mkdir(exist_ok=True)
         codex_toml = f'[mcp_servers.blackboard]\nurl = "{mcp_url}"\n'
-        (codex_dir / "config.toml").write_text(codex_toml, encoding="utf-8")
+        if mcp_token:
+            codex_toml += f'http_headers = {{ Authorization = "Bearer {mcp_token}" }}\n'
+        codex_path = codex_dir / "config.toml"
+        codex_path.write_text(codex_toml, encoding="utf-8")
+        codex_path.chmod(0o600)
 
     def agent_git_env(self, agent_id: str, provider: str, model: str) -> dict[str, str]:
         author_name = f"{agent_id} ({provider}:{model})"
@@ -468,17 +560,27 @@ class WorktreeManager:
         with tempfile.TemporaryDirectory(prefix="orch-gate-home-") as gate_home:
             return await self._run_gate_commands(worktree, gate_home, results)
 
-    def _gate_invocation(self, command: list[str], worktree: Path, gate_home: str) -> tuple[list[str], dict[str, str]]:
+    def _gate_invocation(
+        self,
+        command: list[str],
+        worktree: Path,
+        gate_home: str,
+        *,
+        container_name: str | None = None,
+    ) -> tuple[list[str], dict[str, str]]:
         extra = {"GIT_AUTHOR_NAME": "orch-merge-gate", "GIT_COMMITTER_NAME": "orch-merge-gate"}
         image = self.merge_gate.container_image
         if image:
             user = f"{os.getuid()}:{os.getgid()}" if hasattr(os, "getuid") else "1000:1000"
-            wrapped = [
-                "docker", "run", "--rm", "--network=none", "--user", user,
+            wrapped = ["docker", "run", "--rm"]
+            if container_name:
+                wrapped.extend(["--name", container_name])
+            wrapped.extend([
+                "--network=none", "--user", user,
                 "--cap-drop=ALL", "--security-opt=no-new-privileges",
                 "-e", "HOME=/tmp", "-v", f"{worktree}:/workspace", "-w", "/workspace",
                 image, *command,
-            ]
+            ])
             return wrapped, sanitized_process_environment(extra)
         env = sanitized_process_environment(extra)
         if self.merge_gate.isolate_home:
@@ -489,6 +591,23 @@ class WorktreeManager:
             })
         return command, env
 
+    async def _remove_gate_container(self, container_name: str) -> None:
+        """Best-effort removal of a timed-out or cancelled Merge Gate container."""
+        try:
+            cleanup = await asyncio.create_subprocess_exec(
+                "docker", "rm", "-f", container_name,
+                env=sanitized_process_environment(),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            try:
+                await asyncio.wait_for(cleanup.communicate(), timeout=5)
+            except TimeoutError:
+                cleanup.kill()
+                await cleanup.communicate()
+        except OSError:
+            pass
+
     async def _run_gate_commands(self, worktree: Path, gate_home: str, results: list[str]) -> tuple[bool, str]:
         for command in self.merge_gate.commands:
             if not command or any(not isinstance(part, str) or not part for part in command):
@@ -497,8 +616,11 @@ class WorktreeManager:
                 self.firewall.validate(" ".join(command))
             except PermissionError as exc:
                 return False, str(exc)
+            container_name = f"orch-gate-{uuid.uuid4().hex[:12]}" if self.merge_gate.container_image else None
             try:
-                argv, gate_env = self._gate_invocation(command, worktree, gate_home)
+                argv, gate_env = self._gate_invocation(
+                    command, worktree, gate_home, container_name=container_name
+                )
                 proc = await asyncio.create_subprocess_exec(
                     *argv,
                     cwd=str(worktree),
@@ -510,10 +632,18 @@ class WorktreeManager:
                     stdout, stderr = await asyncio.wait_for(
                         proc.communicate(), timeout=self.merge_gate.timeout_seconds
                     )
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     proc.kill()
                     await proc.communicate()
+                    if container_name:
+                        await self._remove_gate_container(container_name)
                     return False, f"Merge-gate command timed out after {self.merge_gate.timeout_seconds}s: {command[0]}"
+                except asyncio.CancelledError:
+                    proc.kill()
+                    await proc.communicate()
+                    if container_name:
+                        await self._remove_gate_container(container_name)
+                    raise
             except OSError as exc:
                 return False, f"Could not start merge-gate command '{command[0]}': {exc}"
             out_text = stdout.decode("utf-8", errors="replace").strip()

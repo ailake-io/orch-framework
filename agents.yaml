@@ -2,12 +2,13 @@
 # Suporta assinaturas locais via CLI (claude, gemini, codex), APIs diretas e OpenRouter.
 
 deployment:
-  mode: "local"                  # somente o modo local está implementado
+  mode: "local"                  # local | server | cloud (server/cloud exigem PostgreSQL)
   worktree_pool_size: 4
   mcp_transport: "http"          # o runtime atual usa HTTP local
   mcp_host: "127.0.0.1"
   mcp_port: 8765
   db_path: ".orch/state.db"
+  database_url_env: "ORCH_DATABASE_URL"
 
 providers:
   claude:
@@ -50,7 +51,7 @@ providers:
 routing_policy:
   triage_router:
     provider: "gemini"
-    tier: "fast"                 # usado por `orch workspace plan`; `orch run` não faz planejamento LLM automático
+    tier: "fast"                 # usado pelo agente planejador (`orch run` e `orch workspace plan`)
   overflow_to_openrouter: true   # Transborda automaticamente se CLI atingir rate limit (429)
 
   roles:
@@ -89,9 +90,9 @@ security:
     - "wget | sh"
 
 history:
-  enabled: true                  # opções reservadas; gravação ainda não pode ser desativada
-  track_diffs: true              # ainda não controla a coleta de diffs
-  retention_days: 90              # expurgo automático ainda não está implementado
+  enabled: true                  # desativa novos registros de histórico quando false
+  track_diffs: true              # omite arquivos tocados e diff_stat quando false
+  retention_days: 90             # expurgo automático de registros vencidos na inicialização
 
 merge_gate:
   commands:

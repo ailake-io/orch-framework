@@ -21,7 +21,7 @@ from orch.coordination import (
 )
 from orch.drivers import HybridAgentDriver
 from orch.mcp_server import SharedMCPServer
-from orch.storage import BlackboardStore, HistoryRecord
+from orch.storage import BlackboardStore, HistoryRecord, PostgresBlackboardStore, create_store
 from orch.worktree_manager import WorktreeManager
 
 logger = logging.getLogger(__name__)
@@ -39,6 +39,8 @@ class TaskNode:
     auth_mode: str = ""
     branch: str = ""
     base_branch: str | None = None
+    merge_branches: list[str] = field(default_factory=list)
+    scope: list[str] = field(default_factory=list)
     resume_worktree: bool = False
     tokens_total: int = 0
     cached_tokens: int = 0
@@ -67,10 +69,16 @@ class OrchestratorEngine:
         self.repo_root = repo_root.resolve()
         self.config = config
         self.session_id = f"sess-{uuid.uuid4().hex[:8]}"
-        self.store = BlackboardStore(self.repo_root / config.deployment.db_path)
-        self.store.prune_history(config.history.retention_days)
-        self.coordinator = lease_coordinator(self.repo_root)
         self.coordination_namespace = repository_namespace(self.repo_root)
+        self.store: BlackboardStore = create_store(
+            self.repo_root,
+            db_path=config.deployment.db_path,
+            deployment_mode=config.deployment.mode,
+            database_url_env=config.deployment.database_url_env,
+        )
+        history_ns = self.coordination_namespace if isinstance(self.store, PostgresBlackboardStore) else None
+        self.store.prune_history(config.history.retention_days, namespace=history_ns)
+        self.coordinator = lease_coordinator(self.repo_root)
         self.blackboard = CoordinatedBlackboard(self.store, self.coordinator, self.coordination_namespace)
         self.wt_manager = WorktreeManager(
             self.repo_root,
@@ -90,8 +98,21 @@ class OrchestratorEngine:
         self.agents: dict[str, TaskNode] = {}
         self._active_agents: set[str] = set()
         self.final_branch: str | None = None
+        self.planner_cost_usd: float = 0.0
         self._worktree_semaphore = asyncio.Semaphore(max(1, config.deployment.worktree_pool_size))
         self._init_default_agents()
+
+    def total_cost_usd(self) -> float:
+        return self.planner_cost_usd + sum(node.cost_usd for node in self.agents.values())
+
+    def _budget_exceeded_error(self) -> str | None:
+        limit = self.config.routing_policy.max_cost_usd
+        if limit is None:
+            return None
+        spent = self.total_cost_usd()
+        if spent >= limit:
+            return f"Session cost budget exceeded (${spent:.4f} >= ${limit:.4f} max_cost_usd)."
+        return None
 
     def _init_default_agents(self) -> None:
         role_to_agent = {
@@ -114,6 +135,7 @@ class OrchestratorEngine:
                 model=model,
                 auth_mode=auth,
                 branch=f"ai/{agent_id}",
+                scope=list(target.scope),
             )
 
     def start_services(self) -> None:
@@ -123,25 +145,37 @@ class OrchestratorEngine:
         self.mcp.stop()
         if isinstance(self.coordinator, RemoteLeaseCoordinator):
             self.coordinator.close()
+        if getattr(self.driver, "_pooled_clients", None):
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                asyncio.run(self.driver.aclose())
+            else:
+                loop.create_task(self.driver.aclose())
+        if hasattr(self.store, "close"):
+            self.store.close()
 
     async def _publish(self, **event: object) -> int:
         # Remote coordination makes this an HTTP call; keep it off the event loop so lease
         # renewals and other agents are not stalled.
         return await asyncio.to_thread(self.blackboard.publish_event, **event)
 
-    async def _repo_map(self, query: str = "") -> str:
-        return await asyncio.to_thread(self.repo_mapper.build_repo_map, self.repo_root, query=query)
+    async def _repo_map(self, query: str = "", scope_paths: list[str] | None = None) -> str:
+        return await asyncio.to_thread(
+            self.repo_mapper.build_repo_map, self.repo_root, query=query, scope_paths=scope_paths
+        )
 
     def _build_fixed_prefix(self, agent: TaskNode, repo_map: str) -> str:
-        """Immutable prefix block designed to maximize provider prompt/prefix caching."""
+        """Immutable shared prefix across all agents to maximize provider prompt/prefix caching."""
         return (
-            f"You are agent '{agent.agent_id}' (role: {agent.role}) inside the orch multi-AI framework.\n"
-            f"RULES:\n"
-            f"1. Work strictly inside your isolated Git Worktree.\n"
-            f"2. Use available file tools to inspect and edit the worktree.\n"
-            f"3. Never read or output secrets or credentials.\n"
-            f"4. You cannot run shell commands. After your turn the operator runs these Merge Gate checks; "
-            f"your changes must pass them: git diff --check (no trailing whitespace or blank lines at EOF)"
+            "You are an autonomous software engineering agent inside the orch multi-AI framework.\n"
+            "RULES:\n"
+            "1. Work strictly inside your isolated Git Worktree.\n"
+            "2. Use available file tools (list_files, search_code, read_file, edit_file, write_file, delete_file, git_diff) "
+            "to inspect and edit the worktree.\n"
+            "3. Never read or output secrets or credentials.\n"
+            "4. You cannot run shell commands. After your turn the operator runs these Merge Gate checks; "
+            "your changes must pass them: git diff --check (no trailing whitespace or blank lines at EOF)"
             + "".join(f"; {' '.join(cmd)}" for cmd in self.config.merge_gate.commands)
             + ".\n\n"
             f"=== REPOSITORY AST MAP ===\n{repo_map}"
@@ -184,9 +218,30 @@ class OrchestratorEngine:
                         f'...]}}. "agents" lists {pick}.'
                     ),
                     worktree_path=Path(scratch),
+                    allow_tools=False,
                 )
-            match = re.search(r"\{.*\}", result.output_text, re.DOTALL)
-            plan = json.loads(match.group(0)) if result.success and match else {}
+            self.planner_cost_usd += result.cost_usd
+            self._record_history(
+                HistoryRecord(
+                    session_id=self.session_id,
+                    task_id=f"P-{uuid.uuid4().hex[:4]}",
+                    agent_id="planner",
+                    role="triage_router",
+                    provider=result.provider,
+                    auth_mode=result.auth_mode,
+                    requested_model=result.requested_model,
+                    routed_model=result.routed_model,
+                    action_type="planning",
+                    summary=(result.output_text.strip()[:280] if result.output_text else "planning"),
+                    prompt_tokens=result.prompt_tokens,
+                    cached_tokens=result.cached_tokens,
+                    completion_tokens=result.completion_tokens,
+                    cost_usd=result.cost_usd,
+                    latency_ms=result.latency_ms,
+                    status="completed" if result.success else "failed",
+                )
+            )
+            plan = _extract_first_json_object(result.output_text) if result.success else {}
         except Exception:
             logger.exception("Planning failed; running agents with generic role descriptions")
             plan = {}
@@ -200,8 +255,12 @@ class OrchestratorEngine:
         criteria = [str(c)[:300] for c in raw_criteria if c][:20]
         return picked or candidates, tasks, criteria
 
-    async def _run_with_recovery(self, node: "TaskNode", repo_map: str, objective: str,
+    async def _run_with_recovery(self, node: TaskNode, repo_map: str, objective: str,
                                  extra_instruction: str | None = None) -> object:
+        budget_err = self._budget_exceeded_error()
+        if budget_err:
+            node.status, node.last_error = "ERROR", budget_err
+            return budget_err
         try:
             outcome: object = await self.run_agent_turn(
                 node, repo_map, objective=objective, extra_instruction=extra_instruction
@@ -211,6 +270,10 @@ class OrchestratorEngine:
         for _ in range(self.config.routing_policy.max_agent_retries):
             if outcome is None and node.status == "MERGE_READY":
                 break
+            budget_err = self._budget_exceeded_error()
+            if budget_err:
+                node.status, node.last_error = "ERROR", budget_err
+                return budget_err
             # Recover instead of giving up: rerun the agent on its own worktree (partial work kept)
             # with the failure in front of it, so it can see what is missing and continue.
             error = node.last_error or str(outcome)
@@ -231,13 +294,17 @@ class OrchestratorEngine:
                 node.resume_worktree = False
         return outcome
 
-    async def _review_rounds(self, qa: "TaskNode", developer: "TaskNode", repo_map: str,
+    async def _review_rounds(self, qa: TaskNode, developer: TaskNode, repo_map: str,
                              objectives: dict[str, str], outcome: object) -> object:
         """QA rejection (verdict or failing tests) goes back to the developer, then QA checks again."""
         for _ in range(self.config.routing_policy.max_review_rounds):
             rejection = _qa_rejection(qa, outcome)
             if rejection is None:
                 break
+            budget_err = self._budget_exceeded_error()
+            if budget_err:
+                qa.status, qa.last_error = "ERROR", budget_err
+                return budget_err
             # The developer continues from QA's branch so it sees QA's tests; QA then continues from
             # the developer's fix. Each branch is an ancestor of the other's new base, so both fast-forward.
             developer.base_branch = qa.branch
@@ -263,7 +330,7 @@ class OrchestratorEngine:
             return qa.last_error
         return outcome
 
-    def _team_status(self, current: "TaskNode") -> str:
+    def _team_status(self, current: TaskNode) -> str:
         """Where every other agent stands, so an agent knows what peers did, are doing, or broke."""
         lines = [
             _team_status_line(n, self.store.redactor) for n in self.agents.values() if n.agent_id != current.agent_id
@@ -372,7 +439,7 @@ class OrchestratorEngine:
         # The last passing agent's branch holds every earlier agent's work too.
         self.final_branch = base_branch
         failures: list[str] = []
-        for node, outcome in zip(nodes, outcomes):
+        for node, outcome in zip(nodes, outcomes, strict=False):
             if isinstance(outcome, BaseException):
                 node.status = "ERROR"
                 node.last_error = f"{type(outcome).__name__}: {outcome}"
@@ -401,6 +468,8 @@ class OrchestratorEngine:
         shared_context: str = "",
         base_branch: str | None = None,
         resume_worktree: bool = False,
+        merge_branches: list[str] | None = None,
+        scope: list[str] | None = None,
     ) -> TaskNode:
         """Run one explicitly assigned workspace task in this repository."""
         target = self.config.routing_policy.roles.get(role)
@@ -409,6 +478,7 @@ class OrchestratorEngine:
         provider = self.config.resolve_provider(target.provider)
         model = self.config.resolve_model(provider, target.tier, target.model_override)
         auth_mode = self.config.providers[provider].auth if provider in self.config.providers else "api_key"
+        effective_scope = list(scope) if scope else list(target.scope)
         node = TaskNode(
             task_id=task_id,
             agent_id=agent_id,
@@ -419,10 +489,12 @@ class OrchestratorEngine:
             auth_mode=auth_mode,
             branch=f"ai/{agent_id}",
             base_branch=base_branch,
+            merge_branches=list(merge_branches or []),
+            scope=effective_scope,
             resume_worktree=resume_worktree,
         )
         self.agents[agent_id] = node
-        repo_map = await self._repo_map(objective)
+        repo_map = await self._repo_map(objective, scope_paths=effective_scope or None)
         await self.run_agent_turn(
             node,
             repo_map=repo_map,
@@ -600,6 +672,7 @@ class OrchestratorEngine:
                     await self.coordinator.release(capacity_key, capacity_owner)
                 except Exception:
                     logger.exception("Could not release capacity lease for agent %s", node.agent_id)
+            self.mcp.revoke_agent_token(node.agent_id)
             self._active_agents.discard(node.agent_id)
         return node.last_error if node.status == "ERROR" else None
 
@@ -627,16 +700,20 @@ class OrchestratorEngine:
         node.auth_mode = self.config.providers[provider].auth if provider in self.config.providers else "api_key"
         node.status = "WORKING"
 
-        slot = await self.wt_manager.provision_slot(
-            agent_id=node.agent_id,
-            provider=provider,
-            requested_model=model,
-            routed_model=model,
-            task_id=node.task_id,
-            mcp_url=self.mcp.agent_url(node.agent_id),
-            resume_existing=continue_session or node.resume_worktree,
-            base_branch=base_branch,
-        )
+        slot_kwargs: dict[str, object] = {
+            "agent_id": node.agent_id,
+            "provider": provider,
+            "requested_model": model,
+            "routed_model": model,
+            "task_id": node.task_id,
+            "mcp_url": self.mcp.url,
+            "mcp_token": self.mcp.agent_token(node.agent_id),
+            "resume_existing": continue_session or node.resume_worktree,
+            "base_branch": base_branch,
+        }
+        if node.merge_branches:
+            slot_kwargs["merge_branches"] = list(node.merge_branches)
+        slot = await self.wt_manager.provision_slot(**slot_kwargs)  # type: ignore[arg-type]
         node.branch = slot.branch
 
         deltas = await asyncio.to_thread(
@@ -651,8 +728,17 @@ class OrchestratorEngine:
         if extra_instruction:
             human_notes = f"{human_notes}\n{extra_instruction}".strip()
 
-        fixed_prefix = self._build_fixed_prefix(node, repo_map or await self._repo_map())
+        fixed_prefix = self._build_fixed_prefix(
+            node, repo_map or await self._repo_map(scope_paths=node.scope or None)
+        )
+        scope_note = (
+            f"\nAllowed write scope (monorepo): {', '.join(node.scope)} "
+            "(you may read the whole repository, but only modify files inside these paths)."
+            if node.scope
+            else ""
+        )
         dynamic_prompt = (
+            f"=== AGENT IDENTITY ===\nYou are agent '{node.agent_id}' (role: {node.role}).{scope_note}\n\n"
             f"=== TEAM STATUS ===\n{self._team_status(node)}\n\n"
             f"=== DELTA EVENTS FROM PEER MODELS ===\n{delta_summary}\n\n"
             f"=== OBJECTIVE ===\n{node.objective}\n"
@@ -666,6 +752,9 @@ class OrchestratorEngine:
             )
         )
 
+        exec_kwargs: dict[str, object] = {}
+        if node.scope:
+            exec_kwargs["allowed_write_prefixes"] = list(node.scope)
         result = await self.driver.execute(
             agent_id=node.agent_id,
             provider=provider,
@@ -674,6 +763,7 @@ class OrchestratorEngine:
             dynamic_prompt=dynamic_prompt,
             worktree_path=slot.path,
             continue_session=continue_session,
+            **exec_kwargs,  # type: ignore[arg-type]
         )
 
         # Model cascading escalation if initial tier failed and escalate_to is configured
@@ -691,6 +781,7 @@ class OrchestratorEngine:
                 dynamic_prompt=dynamic_prompt + f"\n\nPrevious attempt failed: {result.output_text[:400]}",
                 worktree_path=slot.path,
                 continue_session=False,
+                **exec_kwargs,  # type: ignore[arg-type]
             )
 
         diff_stat = await self.wt_manager.commit_agent_changes(
@@ -713,6 +804,7 @@ class OrchestratorEngine:
                 "Make the required changes in the worktree now. If your part truly needs no change, "
                 "reply with NO_CHANGES_NEEDED and the reason.",
                 worktree_path=slot.path, continue_session=False,
+                **exec_kwargs,  # type: ignore[arg-type]
             )
             for attr in ("prompt_tokens", "cached_tokens", "completion_tokens", "cost_usd"):
                 setattr(result, attr, getattr(result, attr) + getattr(retry, attr))
@@ -737,6 +829,8 @@ class OrchestratorEngine:
         for attempt in range(1, self.config.merge_gate.max_fix_attempts + 1):
             if not result.success or gate_ok:
                 break
+            if self._budget_exceeded_error():
+                break
             node.status = f"FIXING {attempt}"
             fix_prompt = (
                 f"=== OBJECTIVE ===\n{node.objective}\n\n"
@@ -753,12 +847,14 @@ class OrchestratorEngine:
                 agent_id=node.agent_id, provider=result.provider, model=result.routed_model,
                 system_prefix=fixed_prefix, dynamic_prompt=fix_prompt, worktree_path=slot.path,
                 continue_session=resumable,
+                **exec_kwargs,  # type: ignore[arg-type]
             )
             if resumable and not fix.success:
                 fix = await self.driver.execute(
                     agent_id=node.agent_id, provider=result.provider, model=result.routed_model,
                     system_prefix=fixed_prefix, dynamic_prompt=fix_prompt, worktree_path=slot.path,
                     continue_session=False,
+                    **exec_kwargs,  # type: ignore[arg-type]
                 )
             for attr in ("prompt_tokens", "cached_tokens", "completion_tokens", "cost_usd"):
                 setattr(result, attr, getattr(result, attr) + getattr(fix, attr))
@@ -830,17 +926,45 @@ class OrchestratorEngine:
     def _record_history(self, record: HistoryRecord) -> None:
         if not self.config.history.enabled:
             return
+        if record.namespace is None:
+            record.namespace = self.coordination_namespace
         if not self.config.history.track_diffs:
             record.files_touched = []
             record.diff_stat = ""
         self.store.record_history(record)
 
 
-def _is_qa(node: "TaskNode") -> bool:
+def _extract_first_json_object(text: str) -> dict[str, object]:
+    """Decode the first balanced JSON object in ``text`` without greedy regex backtracking."""
+    if not text:
+        return {}
+    stripped = text.strip()
+    try:
+        direct = json.loads(stripped)
+        if isinstance(direct, dict):
+            return direct
+    except json.JSONDecodeError:
+        pass
+    decoder = json.JSONDecoder()
+    idx = 0
+    while True:
+        start = text.find("{", idx)
+        if start == -1:
+            return {}
+        try:
+            obj, _end = decoder.raw_decode(text, start)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+        idx = start + 1
+
+
+def _is_qa(node: TaskNode) -> bool:
     return node.agent_id == "qa" or node.role == "qa_and_tests"
 
 
-def _qa_rejection(qa: "TaskNode", outcome: object) -> str | None:
+def _qa_rejection(qa: TaskNode, outcome: object) -> str | None:
     """QA's rejection reason, or None when QA approved (or never produced a verdict)."""
     if qa.status == "MERGE_READY":
         verdicts = re.findall(r"^\W*(APPROVED|REJECTED)\b", qa.last_output, re.MULTILINE)
@@ -852,7 +976,7 @@ def _qa_rejection(qa: "TaskNode", outcome: object) -> str | None:
     return None
 
 
-def _team_status_line(node: "TaskNode", redactor) -> str:
+def _team_status_line(node: TaskNode, redactor) -> str:
     detail = node.last_error if node.status in ("ERROR", "SKIPPED") else node.last_summary
     detail, _ = redactor.redact(detail or "")  # last_error can hold raw provider/gate output
     part = AGENT_SCOPE.get(node.agent_id, node.role)

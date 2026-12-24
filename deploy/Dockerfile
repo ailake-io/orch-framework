@@ -16,8 +16,17 @@ RUN pip install --no-cache-dir -e ".[dev,postgres]" && chown -R orch:orch /works
 USER orch
 ENTRYPOINT ["orch"]
 
-# Runtime image (default): installed package only, no tests, dev tools or editable source.
-FROM base AS runtime
+# Worker image: minimal runtime without PostgreSQL driver for headless agent runs.
+FROM base AS worker
+COPY pyproject.toml README.md /tmp/orch-src/
+COPY orch /tmp/orch-src/orch
+RUN pip install --no-cache-dir "/tmp/orch-src" && rm -rf /tmp/orch-src
+USER orch
+ENTRYPOINT ["orch"]
+CMD ["run", "--headless"]
+
+# Coordination / full runtime image (default): includes PostgreSQL driver and migration tools.
+FROM base AS coordination
 COPY pyproject.toml README.md /tmp/orch-src/
 COPY orch /tmp/orch-src/orch
 COPY tools /opt/orch/tools
@@ -25,3 +34,5 @@ RUN pip install --no-cache-dir "/tmp/orch-src[postgres]" && rm -rf /tmp/orch-src
 USER orch
 ENTRYPOINT ["orch"]
 CMD ["run", "--headless"]
+
+FROM coordination AS runtime

@@ -61,18 +61,34 @@ class WorkspaceTUI(App):
         table = self.query_one("#workspace-table", DataTable)
         table.cursor_type = "row"
         table.add_columns("Task", "Repository", "Role", "Status", "Gate", "Branch", "Result")
-        self._refresh_state()
-        self.set_interval(1.5, self._refresh_state)
+        self._schedule_refresh()
+        self.set_interval(1.5, self._schedule_refresh)
+
+    def _schedule_refresh(self) -> None:
+        self.run_worker(self._refresh_state_async(), exclusive=True)
+
+    async def _refresh_state_async(self) -> None:
+        try:
+            manifest, _run_dir, state = await asyncio.to_thread(load_run_state, self.manifest_path, self.run_id)
+        except Exception as exc:
+            status_widget = self.query_one("#workspace-status", Static)
+            status_widget.update(f"Workspace run {self.run_id}: unable to load status ({type(exc).__name__}: {exc})")
+            return
+        self._apply_state(manifest, state)
 
     def _refresh_state(self) -> None:
-        status_widget = self.query_one("#workspace-status", Static)
-        progress_widget = self.query_one("#workspace-progress", Static)
-        table = self.query_one("#workspace-table", DataTable)
         try:
             manifest, _run_dir, state = load_run_state(self.manifest_path, self.run_id)
         except Exception as exc:
+            status_widget = self.query_one("#workspace-status", Static)
             status_widget.update(f"Workspace run {self.run_id}: unable to load status ({type(exc).__name__}: {exc})")
             return
+        self._apply_state(manifest, state)
+
+    def _apply_state(self, manifest: Any, state: dict[str, Any]) -> None:
+        status_widget = self.query_one("#workspace-status", Static)
+        progress_widget = self.query_one("#workspace-progress", Static)
+        table = self.query_one("#workspace-table", DataTable)
         selected_task_id = self.selected_task_id
         self._manifest = manifest
         self._last_state = state
@@ -139,7 +155,7 @@ class WorkspaceTUI(App):
         if branch != expected_branch:
             diff.write("Stored branch name does not match the expected workspace task branch.")
             return
-        manifest, _, _ = load_run_state(self.manifest_path, self.run_id)
+        manifest, _, _ = await asyncio.to_thread(load_run_state, self.manifest_path, self.run_id)
         repo_root = manifest.repository_path(self.manifest_path, task_state["repository"])
         config = load_config(repo_root)
         manager = WorktreeManager(

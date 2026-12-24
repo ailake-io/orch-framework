@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import fnmatch
 import os
 import re
 from pathlib import Path
@@ -9,7 +10,81 @@ from pathlib import Path
 class RepoMapExtractor:
     """Builds compact structural signatures (~80% fewer tokens than raw files)."""
 
-    IGNORE_DIRS = {".git", ".orch", ".worktrees", "node_modules", ".venv", "__pycache__", "dist", "build"}
+    IGNORE_DIRS = {
+        ".git",
+        ".orch",
+        ".worktrees",
+        "node_modules",
+        ".venv",
+        "venv",
+        "__pycache__",
+        "dist",
+        "build",
+        "target",
+        ".next",
+        ".nuxt",
+        "coverage",
+        "htmlcov",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".mypy_cache",
+    }
+    MAX_FILE_BYTES = 256_000
+    SOURCE_SUFFIXES = {
+        ".py",
+        ".ts",
+        ".tsx",
+        ".js",
+        ".jsx",
+        ".go",
+        ".rs",
+        ".sql",
+        ".java",
+        ".kt",
+        ".cs",
+        ".rb",
+        ".php",
+        ".proto",
+    }
+    MAX_SCANNED_FILES = 3000
+
+    def __init__(self) -> None:
+        # Per-file signature cache keyed by (resolved_path, mtime_ns, size): always fresh, avoids re-parsing.
+        self._sig_cache: dict[tuple[str, int, int], list[str]] = {}
+
+    @staticmethod
+    def _format_py_args(args: ast.arguments) -> str:
+        parts: list[str] = []
+        for arg in args.posonlyargs:
+            parts.append(f"{arg.arg}: {ast.unparse(arg.annotation)}" if arg.annotation else arg.arg)
+        if args.posonlyargs:
+            parts.append("/")
+        for arg in args.args:
+            parts.append(f"{arg.arg}: {ast.unparse(arg.annotation)}" if arg.annotation else arg.arg)
+        if args.vararg:
+            var = f"*{args.vararg.arg}"
+            if args.vararg.annotation:
+                var += f": {ast.unparse(args.vararg.annotation)}"
+            parts.append(var)
+        elif args.kwonlyargs:
+            parts.append("*")
+        for arg in args.kwonlyargs:
+            parts.append(f"{arg.arg}: {ast.unparse(arg.annotation)}" if arg.annotation else arg.arg)
+        if args.kwarg:
+            kw = f"**{args.kwarg.arg}"
+            if args.kwarg.annotation:
+                kw += f": {ast.unparse(args.kwarg.annotation)}"
+            parts.append(kw)
+        return ", ".join(parts)
+
+    @staticmethod
+    def _format_decorators(decorators: list[ast.expr], indent: str) -> list[str]:
+        rendered: list[str] = []
+        for dec in decorators[:3]:
+            text = ast.unparse(dec)
+            if len(text) <= 80:
+                rendered.append(f"{indent}@{text}")
+        return rendered
 
     def extract_python_signatures(self, source: str) -> list[str]:
         lines: list[str] = []
@@ -20,74 +95,148 @@ class RepoMapExtractor:
 
         for node in tree.body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                lines.extend(self._format_decorators(node.decorator_list, "  "))
                 prefix = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
-                args = [a.arg for a in node.args.args]
+                arg_str = self._format_py_args(node.args)
                 ret = f" -> {ast.unparse(node.returns)}" if node.returns else ""
-                lines.append(f"  {prefix} {node.name}({', '.join(args)}){ret}")
+                lines.append(f"  {prefix} {node.name}({arg_str}){ret}")
             elif isinstance(node, ast.ClassDef):
+                lines.extend(self._format_decorators(node.decorator_list, "  "))
                 bases = [ast.unparse(b) for b in node.bases]
                 base_str = f"({', '.join(bases)})" if bases else ""
                 lines.append(f"  class {node.name}{base_str}:")
+                field_count = 0
                 for item in node.body:
-                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name) and field_count < 12:
+                        lines.append(f"    {item.target.id}: {ast.unparse(item.annotation)}")
+                        field_count += 1
+                    elif isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        lines.extend(self._format_decorators(item.decorator_list, "    "))
                         prefix = "async def" if isinstance(item, ast.AsyncFunctionDef) else "def"
-                        args = [a.arg for a in item.args.args]
+                        arg_str = self._format_py_args(item.args)
                         ret = f" -> {ast.unparse(item.returns)}" if item.returns else ""
-                        lines.append(f"    {prefix} {item.name}({', '.join(args)}){ret}")
+                        lines.append(f"    {prefix} {item.name}({arg_str}){ret}")
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id.isupper():
+                lines.append(f"  {node.target.id}: {ast.unparse(node.annotation)}")
         return lines
 
     def extract_generic_signatures(self, source: str) -> list[str]:
         sig_re = re.compile(
-            r"^\s*(?:export\s+)?(?:async\s+)?(?:function|class|interface|type|const\s+\w+\s*=\s*\(|def|func|struct)\s+[^{;]+",
+            r"^\s*(?:(?:export|public|private|protected|internal|pub(?:\([^)]*\))?)\s+)*"
+            r"(?:(?:static|abstract|final|async|unsafe)\s+)*"
+            r"(?:function|class|interface|type|record|enum|trait|impl|struct|fn|func|def|message|service|"
+            r"const\s+\w+\s*=\s*(?:async\s*)?\()[^{;]+",
             re.MULTILINE,
         )
         return [f"  {m.group(0).strip()}" for m in sig_re.finditer(source)][:40]
 
-    MAX_FILE_BYTES = 256_000
-    SOURCE_SUFFIXES = {".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".sql"}
+    @staticmethod
+    def _load_gitignore_patterns(root: Path) -> list[str]:
+        gitignore = root / ".gitignore"
+        if not gitignore.is_file():
+            return []
+        patterns: list[str] = []
+        try:
+            for raw in gitignore.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#") or line.startswith("!"):
+                    continue
+                patterns.append(line.rstrip("/"))
+        except OSError:
+            return []
+        return patterns
 
-    MAX_SCANNED_FILES = 3000
+    @staticmethod
+    def _is_gitignored(rel_posix: str, name: str, patterns: list[str]) -> bool:
+        for pat in patterns:
+            if "/" in pat:
+                if fnmatch.fnmatch(rel_posix, pat.lstrip("/")) or rel_posix.startswith(pat.lstrip("/") + "/"):
+                    return True
+            elif fnmatch.fnmatch(name, pat) or fnmatch.fnmatch(rel_posix, pat):
+                return True
+        return False
 
-    def build_repo_map(self, root: Path, max_files: int = 80, query: str = "", max_chars: int = 24_000) -> str:
-        """Signature map of the repo, most relevant files to `query` first, capped by size."""
+    def _signatures_for_file(self, path: Path, mtime_ns: int, size: int) -> list[str]:
+        key = (str(path), mtime_ns, size)
+        cached = self._sig_cache.get(key)
+        if cached is not None:
+            return cached
+        content = path.read_text(encoding="utf-8", errors="ignore")
+        sigs = (
+            self.extract_python_signatures(content)
+            if path.suffix == ".py"
+            else self.extract_generic_signatures(content)
+        )
+        if len(self._sig_cache) > 10_000:
+            self._sig_cache.clear()
+        self._sig_cache[key] = sigs
+        return sigs
+
+    def build_repo_map(
+        self,
+        root: Path,
+        max_files: int = 80,
+        query: str = "",
+        max_chars: int = 24_000,
+        scope_paths: list[str] | None = None,
+    ) -> str:
+        """Signature map of the repo, prioritizing monorepo `scope_paths` and `query` relevance."""
         from orch.security import PathJail, SecretRedactor, SecurityViolationError
 
+        root = root.resolve()
         jail = PathJail(root)
+        gitignore_patterns = self._load_gitignore_patterns(root)
+        normalized_scopes = [s.strip().strip("/") for s in (scope_paths or []) if s.strip().strip("/") not in {"", "."}]
         candidates: list[tuple[str, str]] = []
         scanned = 0
-        # os.walk with in-place pruning never descends into node_modules/.venv/etc.
+        # os.walk with in-place pruning never descends into node_modules/.venv/gitignored dirs.
         for parent, dirs, files in os.walk(root):
-            dirs[:] = sorted(d for d in dirs if d not in self.IGNORE_DIRS and not d.startswith("."))
+            parent_path = Path(parent)
+            kept_dirs: list[str] = []
+            for d in sorted(dirs):
+                if d in self.IGNORE_DIRS or d.startswith(".") or d.endswith(".egg-info"):
+                    continue
+                rel_dir = (parent_path / d).relative_to(root).as_posix()
+                if gitignore_patterns and self._is_gitignored(rel_dir, d, gitignore_patterns):
+                    continue
+                kept_dirs.append(d)
+            dirs[:] = kept_dirs
             for name in sorted(files):
-                path = Path(parent) / name
+                path = parent_path / name
                 if path.suffix not in self.SOURCE_SUFFIXES or path.is_symlink():
+                    continue
+                rel_posix = path.relative_to(root).as_posix()
+                if gitignore_patterns and self._is_gitignored(rel_posix, name, gitignore_patterns):
                     continue
                 scanned += 1
                 try:
-                    jail.resolve_safe(path)  # skips secrets.py-like credential files and blocked dirs
-                    if path.stat().st_size > self.MAX_FILE_BYTES:
+                    jail.resolve_safe(path)  # skips secrets/credential files and blocked dirs
+                    st = path.stat()
+                    if st.st_size > self.MAX_FILE_BYTES:
                         continue
-                    content = path.read_text(encoding="utf-8", errors="ignore")
+                    sigs = self._signatures_for_file(path, st.st_mtime_ns, st.st_size)
                 except (OSError, SecurityViolationError):
                     continue
-                sigs = (
-                    self.extract_python_signatures(content)
-                    if path.suffix == ".py"
-                    else self.extract_generic_signatures(content)
-                )
                 if sigs:
-                    candidates.append((path.relative_to(root).as_posix(), "\n".join(sigs)))
+                    candidates.append((rel_posix, "\n".join(sigs)))
                 if scanned >= self.MAX_SCANNED_FILES:
                     break
             if scanned >= self.MAX_SCANNED_FILES:
                 break
 
-        # ponytail: keyword overlap ranking; swap for embeddings if large repos still miss files.
         words = {w for w in re.findall(r"[a-z0-9_]{3,}", query.lower())}
+
         def score(item: tuple[str, str]) -> int:
-            haystack = f"{item[0]} {item[1]}".lower()
-            return sum(1 for w in words if w in haystack)
-        if words:
+            rel = item[0]
+            in_scope = 100 if normalized_scopes and any(
+                rel == scope or rel.startswith(scope + "/") for scope in normalized_scopes
+            ) else 0
+            if not words:
+                return in_scope
+            haystack = f"{rel} {item[1]}".lower()
+            return in_scope + sum(1 for w in words if w in haystack)
+
+        if words or normalized_scopes:
             candidates.sort(key=score, reverse=True)  # stable: ties keep path order
         sections: list[str] = []
         used = 0

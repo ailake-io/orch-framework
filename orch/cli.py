@@ -6,30 +6,6 @@ import json
 import os
 from pathlib import Path
 
-import yaml
-
-from orch.config import (
-    build_default_config,
-    detect_environment,
-    load_config,
-    sensitive_config_keys,
-    trust_config,
-)
-from orch.coordination import lease_coordinator, repository_namespace, serve_coordination
-from orch.coordination import RemoteLeaseCoordinator
-from orch.history import HistoryReporter
-from orch.router import OrchestratorEngine
-from orch.storage import BlackboardStore
-from orch.worktree_manager import WorktreeManager
-from orch.workspace import (
-    WorkspaceRunner,
-    generate_workspace_plan,
-    load_run_state,
-    merge_workspace_tasks,
-    recover_workspace_merge,
-    render_workspace_status,
-)
-
 
 def _suggest_merge_checks(repo_root: Path) -> list[list[str]]:
     checks: list[list[str]] = []
@@ -64,6 +40,10 @@ def _suggest_merge_checks(repo_root: Path) -> list[list[str]]:
 
 
 def cmd_init(repo_root: Path) -> None:
+    import yaml
+
+    from orch.config import build_default_config, detect_environment, trust_config
+
     orch_dir = repo_root / ".orch"
     orch_dir.mkdir(parents=True, exist_ok=True)
 
@@ -98,6 +78,10 @@ def cmd_init(repo_root: Path) -> None:
 
 
 def cmd_trust(repo_root: Path) -> None:
+    import yaml
+
+    from orch.config import sensitive_config_keys, trust_config
+
     cfg_path = repo_root / "agents.yaml"
     if not cfg_path.is_file():
         raise SystemExit(f"No {cfg_path} to trust")
@@ -113,28 +97,45 @@ def cmd_trust(repo_root: Path) -> None:
 
 
 def cmd_history(repo_root: Path, by_model: bool, export_fmt: str | None) -> None:
+    from orch.config import load_config
+    from orch.coordination import repository_namespace
+    from orch.history import HistoryReporter
+    from orch.storage import PostgresBlackboardStore, create_store
+
     cfg = load_config(repo_root)
-    store = BlackboardStore(repo_root / cfg.deployment.db_path)
-    reporter = HistoryReporter(store)
+    store = create_store(
+        repo_root,
+        db_path=cfg.deployment.db_path,
+        deployment_mode=cfg.deployment.mode,
+        database_url_env=cfg.deployment.database_url_env,
+    )
+    namespace = repository_namespace(repo_root) if isinstance(store, PostgresBlackboardStore) else None
+    reporter = HistoryReporter(store, namespace=namespace)
+    try:
+        if export_fmt:
+            print(reporter.export_changelog(fmt=export_fmt))
+            return
 
-    if export_fmt:
-        print(reporter.export_changelog(fmt=export_fmt))
-        return
+        if by_model:
+            summary = reporter.summarize_by_model()
+            print(json.dumps(summary, indent=2, ensure_ascii=False))
+            return
 
-    if by_model:
-        summary = reporter.summarize_by_model()
-        print(json.dumps(summary, indent=2, ensure_ascii=False))
-        return
-
-    for item in store.query_history(limit=50):
-        print(
-            f"#{item['event_id']} | {item['provider']}/{item['routed_model']} "
-            f"({item['agent_id']}, {item['auth_mode']}) -> {item['summary']} "
-            f"[tokens={item['prompt_tokens']}+{item['completion_tokens']}, cost=${item['cost_usd']:.4f}]"
-        )
+        for item in store.query_history(limit=50, namespace=namespace):
+            print(
+                f"#{item['event_id']} | {item['provider']}/{item['routed_model']} "
+                f"({item['agent_id']}, {item['auth_mode']}) -> {item['summary']} "
+                f"[tokens={item['prompt_tokens']}+{item['completion_tokens']}, cost=${item['cost_usd']:.4f}]"
+            )
+    finally:
+        store.close()
 
 
 def cmd_clean(repo_root: Path, apply: bool) -> None:
+    from orch.config import load_config
+    from orch.coordination import RemoteLeaseCoordinator, lease_coordinator, repository_namespace
+    from orch.worktree_manager import WorktreeManager
+
     cfg = load_config(repo_root)
     coordinator = lease_coordinator(repo_root)
     namespace = repository_namespace(repo_root)
@@ -241,6 +242,9 @@ def main() -> None:
         return
 
     if args.command == "doctor":
+        from orch.config import detect_environment, load_config
+        from orch.storage import is_production_mode, resolve_postgres_url
+
         report = detect_environment()
         try:
             cfg = load_config(repo_root)
@@ -256,6 +260,20 @@ def main() -> None:
                     "auth": prov.auth, "api": api, "base_url": base_url, "api_key_env": key_envs[0],
                     "api_key_set": any(os.getenv(v) for v in key_envs), "models": prov.models,
                 })
+            import importlib.util
+
+            pg_url_set = False
+            try:
+                pg_url_set = bool(resolve_postgres_url(cfg.deployment.database_url_env))
+            except ValueError:
+                pg_url_set = False
+            report["storage"] = {
+                "deployment_mode": cfg.deployment.mode,
+                "production_enforced": is_production_mode(cfg.deployment.mode),
+                "backend": "postgresql" if pg_url_set else "sqlite",
+                "database_url_env": cfg.deployment.database_url_env,
+                "postgres_driver_installed": importlib.util.find_spec("psycopg") is not None,
+            }
         print(json.dumps(report, indent=2))
         return
 
@@ -264,6 +282,8 @@ def main() -> None:
         return
 
     if args.command == "coordination" and args.coordination_command == "serve":
+        from orch.coordination import serve_coordination
+
         serve_coordination(
             host=args.host, port=args.port, certfile=args.certfile, keyfile=args.keyfile,
             trusted_proxy=args.trusted_proxy,
@@ -275,6 +295,15 @@ def main() -> None:
         return
 
     if args.command == "workspace":
+        from orch.workspace import (
+            WorkspaceRunner,
+            generate_workspace_plan,
+            load_run_state,
+            merge_workspace_tasks,
+            recover_workspace_merge,
+            render_workspace_status,
+        )
+
         manifest_path = Path(args.manifest).expanduser()
         try:
             if args.workspace_command == "run":
@@ -341,6 +370,10 @@ def main() -> None:
 
     if headless and not prompt:
         parser.error("run --headless requires a task prompt")
+
+    from orch.config import load_config
+    from orch.history import HistoryReporter
+    from orch.router import OrchestratorEngine
 
     cfg = load_config(repo_root)
 

@@ -469,3 +469,95 @@ def test_file_block_never_overwrites_unreadable_existing_file(tmp_path):
     modified, errors = apply_text_edits(ws, "=== FILE big.bin ===\nx\n=== END ===")
     assert modified == [] and "exists" in errors[0]
     assert (wt / "big.bin").read_bytes() == b"\xff\xfe" * 10
+
+
+def test_estimate_cost_usd_defaults_and_custom_pricing() -> None:
+    from orch.drivers import estimate_cost_usd
+
+    # 1M uncached input + 1M output on claude-sonnet = $3 + $15 = $18
+    assert estimate_cost_usd("claude-sonnet-4-6", 1_000_000, 0, 1_000_000) == pytest.approx(18.0)
+    # Half cached: 500k * $3 + 500k * $0.30 = $1.65
+    assert estimate_cost_usd("claude-sonnet-4-6", 1_000_000, 500_000, 0) == pytest.approx(1.65)
+    # Custom override takes precedence
+    custom = {"my-local-model": {"input_per_1m": 1.0, "cached_per_1m": 0.1, "output_per_1m": 2.0}}
+    assert estimate_cost_usd("my-local-model", 500_000, 0, 500_000, custom_pricing=custom) == pytest.approx(1.5)
+
+
+def test_api_driver_respects_max_tool_steps_parallel_reads_and_plain_completion(monkeypatch, tmp_path: Path) -> None:
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    (wt / "a.py").write_text("A = 1\n", encoding="utf-8")
+    (wt / "b.py").write_text("B = 2\n", encoding="utf-8")
+
+    responses = [
+        {
+            "model": "gpt-5-mini",
+            "choices": [{
+                "message": {
+                    "tool_calls": [
+                        {"id": "c1", "function": {"name": "read_file", "arguments": json.dumps({"path": "a.py"})}},
+                        {"id": "c2", "function": {"name": "read_file", "arguments": json.dumps({"path": "b.py"})}},
+                    ]
+                }
+            }],
+            "usage": {"prompt_tokens": 1000, "completion_tokens": 100},
+        },
+        {
+            "model": "gpt-5-mini",
+            "choices": [{"message": {"content": "Both files read"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 500, "completion_tokens": 50},
+        },
+    ]
+    install_fake_client(monkeypatch, responses)
+    monkeypatch.setenv("OPENAI_API_KEY", "k")
+    config = OrchConfig(providers={"openai": ProviderConfig(auth="api_key", max_tool_steps=5)})
+    driver = HybridAgentDriver(config, SimpleNamespace(store=BlackboardStore(tmp_path / "s.db")))
+    result = asyncio.run(driver.execute("a", "openai", "gpt-5-mini", "sys", "read both", wt))
+    assert result.success and result.output_text == "Both files read"
+    assert result.cost_usd > 0
+
+    # allow_tools=False omits tools completely for single-shot planning calls.
+    plain_clients = install_fake_client(
+        monkeypatch,
+        [{"model": "gpt-5-mini", "choices": [{"message": {"content": '{"agents": ["backend"]}'}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}],
+    )
+    plan_res = asyncio.run(driver.execute("planner", "openai", "gpt-5-mini", "sys", "plan", wt, allow_tools=False))
+    assert plan_res.success and '"agents"' in plan_res.output_text
+    assert "tools" not in plain_clients[0].calls[0]["payload"]
+
+
+def test_anthropic_driver_caches_tools_and_uses_configured_max_tokens(monkeypatch, tmp_path: Path) -> None:
+    responses = [
+        {"content": [{"type": "text", "text": "Done"}], "stop_reason": "end_turn", "usage": {"input_tokens": 1000, "output_tokens": 200}},
+    ]
+    clients = install_fake_client(monkeypatch, responses)
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    config = OrchConfig(providers={"claude": ProviderConfig(auth="api_key", max_tokens=16384)})
+    driver = HybridAgentDriver(config, SimpleNamespace(store=BlackboardStore(tmp_path / "s.db")))
+    result = asyncio.run(driver._run_anthropic_tools("a", "claude", "claude-sonnet-4-6", "sys", "task", wt, "k"))
+    assert result.success and result.cost_usd > 0
+    sent = clients[0].calls[0]["payload"]
+    assert sent["max_tokens"] == 16384
+    assert sent["tools"][-1]["cache_control"] == {"type": "ephemeral"}
+
+
+def test_cli_streaming_invokes_callback_per_line(tmp_path: Path) -> None:
+    import sys
+
+    fake = tmp_path / "stream-cli"
+    fake.write_text(
+        f"#!{sys.executable}\nimport sys\nsys.stdin.read()\nprint('line1', flush=True)\nprint('line2', flush=True)\n",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    streamed: list[str] = []
+    config = OrchConfig(providers={"custom": ProviderConfig(auth="cli_login", command=[str(fake)])})
+    driver = HybridAgentDriver(config, mcp_server=None)  # type: ignore[arg-type]
+    result = asyncio.run(
+        driver.execute("a", "custom", "m", "s", "t", wt, on_stream=lambda line: streamed.append(line.strip()))
+    )
+    assert result.success
+    assert streamed == ["line1", "line2"]

@@ -4,6 +4,7 @@ import hmac
 import json
 import re
 import secrets
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -12,6 +13,8 @@ from typing import Any
 from orch.ast_compressor import RepoMapExtractor
 from orch.security import PathJail, SecurityViolationError
 from orch.storage import BlackboardStore
+
+_REDACTED_PLACEHOLDER_RE = re.compile(r"\[REDACTED:[A-Z0-9_]+\]")
 
 
 class SharedMCPServer:
@@ -27,24 +30,124 @@ class SharedMCPServer:
         self._thread: Thread | None = None
         # Per-agent capability tokens: only the holder of a worktree's token can act as that agent.
         self._tokens: dict[str, str] = {}
+        self._tokens_lock = threading.Lock()
 
     @property
     def url(self) -> str:
         return f"http://{self.host}:{self.port}/mcp"
 
+    def agent_token(self, agent_id: str) -> str:
+        """Return (or issue) the secret capability token bound to ``agent_id``."""
+        with self._tokens_lock:
+            token = next((t for t, owner in self._tokens.items() if owner == agent_id), None)
+            if token is None:
+                token = secrets.token_urlsafe(32)
+                self._tokens[token] = agent_id
+            return token
+
     def agent_url(self, agent_id: str) -> str:
         """Endpoint URL carrying a secret token bound to ``agent_id``."""
-        token = next((t for t, owner in self._tokens.items() if owner == agent_id), None)
-        if token is None:
-            token = secrets.token_urlsafe(32)
-            self._tokens[token] = agent_id
-        return f"{self.url}/{token}"
+        return f"{self.url}/{self.agent_token(agent_id)}"
+
+    def revoke_agent_token(self, agent_id: str) -> None:
+        """Invalidate any active MCP capability tokens for ``agent_id``."""
+        with self._tokens_lock:
+            stale = [token for token, owner in self._tokens.items() if owner == agent_id]
+            for token in stale:
+                self._tokens.pop(token, None)
 
     def agent_for_token(self, token: str) -> str | None:
-        for candidate, agent_id in self._tokens.items():
+        if not token:
+            return None
+        with self._tokens_lock:
+            snapshot = list(self._tokens.items())
+        for candidate, agent_id in snapshot:
             if hmac.compare_digest(candidate, token):
                 return agent_id
         return None
+
+    @staticmethod
+    def tool_definitions() -> list[dict[str, Any]]:
+        return [
+            {
+                "name": "acquire_lock",
+                "description": "Acquire exclusive edit lease on a file",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "file_path": {"type": "string", "description": "Repository-relative file path"},
+                        "intent": {"type": "string", "description": "Short reason for lock"},
+                    },
+                    "required": ["file_path"],
+                    "additionalProperties": False,
+                },
+            },
+            {
+                "name": "release_lock",
+                "description": "Release edit lease on a file",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "file_path": {"type": "string", "description": "Repository-relative file path"},
+                    },
+                    "required": ["file_path"],
+                    "additionalProperties": False,
+                },
+            },
+            {
+                "name": "publish_contract",
+                "description": "Share API/type contract with peer models",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "contract_key": {"type": "string"},
+                        "summary": {"type": "string"},
+                        "schema": {"type": "string"},
+                        "provider": {"type": "string"},
+                        "model": {"type": "string"},
+                    },
+                    "required": ["summary"],
+                    "additionalProperties": False,
+                },
+            },
+            {
+                "name": "get_delta_events",
+                "description": "Read unseen peer Blackboard updates",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "last_seen_id": {"type": "integer", "minimum": 0},
+                    },
+                    "required": [],
+                    "additionalProperties": False,
+                },
+            },
+            {
+                "name": "get_repo_map",
+                "description": "Get compact AST structural map of codebase",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
+                    },
+                    "required": [],
+                    "additionalProperties": False,
+                },
+            },
+            {
+                "name": "safe_write_file",
+                "description": "Write file inside sandboxed worktree with lock",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "file_path": {"type": "string", "description": "Worktree-relative path"},
+                        "content": {"type": "string", "description": "Complete UTF-8 file content"},
+                    },
+                    "required": ["file_path", "content"],
+                    "additionalProperties": False,
+                },
+            },
+        ]
 
     def dispatch_tool(self, agent_id: str, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
         if tool_name == "acquire_lock":
@@ -78,7 +181,13 @@ class SharedMCPServer:
             return {"ok": True, "events": events}
 
         if tool_name == "get_repo_map":
-            return {"ok": True, "repo_map": self.repo_mapper.build_repo_map(self.repo_root)}
+            query = args.get("query", "")
+            return {
+                "ok": True,
+                "repo_map": self.repo_mapper.build_repo_map(
+                    self.repo_root, query=query if isinstance(query, str) else ""
+                ),
+            }
 
         if tool_name == "safe_write_file":
             if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", agent_id):
@@ -95,20 +204,23 @@ class SharedMCPServer:
 
             jail = PathJail(wt_path)
             try:
-                target = jail.resolve_safe(args["file_path"])
+                target = jail.resolve_safe(args["file_path"], for_write=True)
             except SecurityViolationError as exc:
                 return {"ok": False, "error": str(exc)}
             except (KeyError, TypeError):
                 return {"ok": False, "error": "file_path is required"}
+
+            content = args.get("content")
+            if not isinstance(content, str):
+                return {"ok": False, "error": "content must be a string"}
+            if _REDACTED_PLACEHOLDER_RE.search(content):
+                return {"ok": False, "error": "refusing to write redacted secret placeholder into file"}
 
             relative_path = target.relative_to(wt_path).as_posix()
             ok, msg = self.store.acquire_lock(relative_path, agent_id, "write")
             if not ok:
                 return {"ok": False, "error": msg}
             try:
-                content = args["content"]
-                if not isinstance(content, str):
-                    return {"ok": False, "error": "content must be a string"}
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(content, encoding="utf-8")
             except (KeyError, OSError, TypeError) as exc:
@@ -142,8 +254,15 @@ class SharedMCPServer:
                 if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
                     self._reject(415, "Content-Type must be application/json")
                     return
-                prefix = "/mcp/"
-                agent_id = parent.agent_for_token(self.path[len(prefix):]) if self.path.startswith(prefix) else None
+                token: str | None = None
+                auth_header = self.headers.get("Authorization", "")
+                if self.path == "/mcp" and auth_header:
+                    scheme, _, bearer = auth_header.partition(" ")
+                    if scheme.lower() == "bearer" and bearer:
+                        token = bearer.strip()
+                elif self.path.startswith("/mcp/"):
+                    token = self.path[len("/mcp/"):]
+                agent_id = parent.agent_for_token(token) if token else None
                 if agent_id is None:
                     self._reject(401, "Missing or invalid agent token")
                     return
@@ -161,30 +280,42 @@ class SharedMCPServer:
                     return
                 method = body.get("method", "")
 
-                if method == "tools/list":
-                    result = {
-                        "tools": [
-                            {"name": "acquire_lock", "description": "Acquire exclusive edit lease on a file"},
-                            {"name": "release_lock", "description": "Release edit lease on a file"},
-                            {"name": "publish_contract", "description": "Share API/type contract with peer models"},
-                            {"name": "get_delta_events", "description": "Read unseen peer Blackboard updates"},
-                            {"name": "get_repo_map", "description": "Get compact AST structural map of codebase"},
-                            {"name": "safe_write_file", "description": "Write file inside sandboxed worktree with lock"},
-                        ]
+                if method == "initialize":
+                    result: dict[str, Any] = {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "orch-mcp", "version": "0.1.0"},
                     }
+                elif method == "notifications/initialized":
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+                elif method == "ping":
+                    result = {}
+                elif method == "tools/list":
+                    result = {"tools": parent.tool_definitions()}
                 elif method == "tools/call":
                     params = body.get("params", {})
                     if not isinstance(params, dict) or not isinstance(params.get("arguments", {}), dict):
-                        result = {"ok": False, "error": "Tool parameters and arguments must be objects"}
+                        tool_result: dict[str, Any] = {
+                            "ok": False,
+                            "error": "Tool parameters and arguments must be objects",
+                        }
                     else:
                         try:
-                            result = parent.dispatch_tool(
+                            tool_result = parent.dispatch_tool(
                                 agent_id,
                                 params.get("name", ""),
                                 params.get("arguments", {}),
                             )
                         except (KeyError, TypeError, ValueError) as exc:
-                            result = {"ok": False, "error": f"Invalid tool arguments: {exc}"}
+                            tool_result = {"ok": False, "error": f"Invalid tool arguments: {exc}"}
+                    # Include both standard MCP content/isError and structured fields for backward compatibility.
+                    result = {
+                        **tool_result,
+                        "content": [{"type": "text", "text": json.dumps(tool_result, ensure_ascii=False)}],
+                        "isError": not bool(tool_result.get("ok", True)),
+                    }
                 else:
                     result = {"status": "orch-mcp-ready"}
 

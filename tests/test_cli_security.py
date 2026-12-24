@@ -262,3 +262,28 @@ def test_command_provider_rejects_option_like_model(tmp_path):
         agent_id="a", provider="x", model="--exec=evil", system_prefix="s", dynamic_prompt="t", worktree_path=tmp_path,
     ))
     assert not result.success and "Refusing model name" in result.output_text
+
+
+def test_generic_agent_cli_falls_back_to_stderr_on_failure(tmp_path):
+    import sys
+
+    from orch.config import OrchConfig, ProviderConfig
+    from orch.drivers import HybridAgentDriver
+
+    fake = tmp_path / "failing-agent"
+    fake.write_text(
+        f"#!{sys.executable}\nimport sys\n"
+        "sys.stdin.read()\n"
+        "print('\\x1b[31mfatal: invalid api key\\x1b[0m', file=sys.stderr)\n"
+        "sys.exit(2)\n",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    config = OrchConfig(providers={"aider": ProviderConfig(auth="cli_login", command=[str(fake), "{model}"])})
+    result = asyncio.run(HybridAgentDriver(config, mcp_server=None).execute(  # type: ignore[arg-type]
+        agent_id="a", provider="aider", model="gpt-x", system_prefix="sys", dynamic_prompt="task", worktree_path=wt,
+    ))
+    assert not result.success
+    assert result.output_text == "fatal: invalid api key"
