@@ -472,7 +472,7 @@ def test_mcp_protocol_initialize_tools_list_schema_and_content(tmp_path: Path) -
 
         status, list_resp = rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
         tools = list_resp["result"]["tools"]
-        assert status == 200 and len(tools) == 6
+        assert status == 200 and len(tools) == 7
         assert all("inputSchema" in tool for tool in tools)
 
         status, call_resp = rpc({

@@ -51,7 +51,7 @@ python examples/05_coordination_leases.py
 
 ### Workspace e segurança
 
-- `AgentWorkspace.invoke("list_files", {})` lista arquivos permitidos; `invoke("read_file", {"path": ...})` lê texto; `invoke("write_file", {"path": ..., "content": ...})` grava dentro do workspace. O wrapper retorna um dicionário com `ok` e dados ou erro.
+- `AgentWorkspace.invoke("list_files", {})` lista arquivos permitidos; `invoke("search_code", {"query": ...})` busca texto/regex; `invoke("read_file", {"path": ...})` lê texto; `invoke("git_diff", {})` mostra status e diff; `invoke("edit_file", ...)` faz edição pontual; `invoke("write_file", {"path": ..., "content": ...})` grava e `invoke("delete_file", {"path": ...})` remove dentro do workspace. O wrapper retorna um dicionário com `ok` e dados ou erro.
 - `PathJail.resolve_safe(path)` resolve um caminho e rejeita saídas do workspace, metadados internos e nomes de credenciais.
 - `SecretRedactor.redact(text)` retorna `(texto_limpo, quantidade_substituída)`.
 - `ShellFirewall.validate(command)` retorna normalmente se a string passar pela lista de bloqueio; levanta `SecurityViolationError` (subclasse de `PermissionError`) se encontrar um padrão proibido. Ele valida; não executa o comando.
@@ -59,7 +59,7 @@ python examples/05_coordination_leases.py
 ### MCP, mapa de código e saída
 
 - `SharedMCPServer.dispatch_tool(agent_id, tool_name, args)` despacha diretamente uma das ferramentas locais: `acquire_lock`, `release_lock`, `publish_contract`, `get_delta_events`, `get_repo_map` ou `safe_write_file`. A escrita segura exige que exista um worktree válido do agente em `.orch/worktrees/<agent_id>`.
-- `SharedMCPServer.start_background()` inicia o endpoint HTTP local; `url` informa a URL base `/mcp` e `agent_url(agent_id)` retorna `/mcp/<token>` com token secreto por agente (obrigatório nas requisições HTTP, junto com `Content-Type: application/json`); `stop()` encerra o servidor. Em uso normal, `OrchestratorEngine.start_services()` e `stop_services()` cuidam desse ciclo.
+- `SharedMCPServer.start_background()` inicia o endpoint HTTP local; `url` informa a URL base `/mcp` e `agent_token(agent_id)` / `agent_url(agent_id)` fornecem o token secreto por agente (enviado via `Authorization: Bearer <token>` ou `/mcp/<token>`, obrigatório junto com `Content-Type: application/json`, e revogado por `revoke_agent_token(agent_id)`); `stop()` encerra o servidor. Em uso normal, `OrchestratorEngine.start_services()` e `stop_services()` cuidam desse ciclo.
 - `RepoMapExtractor.extract_python_signatures(source)` extrai assinaturas de classes/funções Python. `build_repo_map(root, max_files)` faz isso para arquivos suportados do repositório e ignora diretórios de build, ambientes virtuais e metadados.
 - `truncate_terminal_output(stdout, stderr, exit_code)` mantém um resumo curto em sucesso e preserva contexto de erro em falhas.
 
@@ -89,7 +89,8 @@ Os exemplos de API acima não substituem o fluxo normal do CLI:
 | Comando | Uso |
 | --- | --- |
 | `orch init` | Cria `.orch/`, adiciona a pasta ao `.gitignore` e gera `agents.yaml` somente se ainda não existir. |
-| `orch doctor` | Mostra disponibilidade de CLIs e presença das variáveis de API. |
+| `orch trust` | Aprova o hash SHA-256 do `agents.yaml` local quando ele define `merge_gate`, `security`, `command`, `base_url` etc. |
+| `orch doctor` | Mostra disponibilidade de CLIs, presença das variáveis de API e backend de storage ativo. |
 | `orch history` | Lista histórico; `--by-model`, `--export md` e `--export json` alteram a visualização. |
 | `orch clean` | Mostra worktrees antigos candidatos à remoção. É prévia. |
 | `orch clean --apply` | Remove somente worktrees limpos, integrados e sem lease ativo. |
@@ -100,6 +101,7 @@ Os exemplos de API acima não substituem o fluxo normal do CLI:
 | `orch workspace merge --manifest orch-workspace.yaml --run-id <id> <tarefas...>` | Integra explicitamente as branches selecionadas em ordem de dependência, repetindo o Merge Gate. |
 | `orch workspace recover --manifest orch-workspace.yaml --run-id <id>` | Reconcilia merges que possam ter sido interrompidos; `--rollback` reverte apenas commits comprovados em HEAD limpo. |
 | `orch workspace ui --manifest orch-workspace.yaml --run-id <id>` | Abre o painel Textual para acompanhar tarefas, consultar diffs e integrar pré-requisitos. |
+| `orch workspace web --manifest orch-workspace.yaml --run-id <id>` | Abre um painel Web local somente leitura para acompanhar o progresso do run. |
 | `orch "prompt"` | Abre a TUI e inicia o trabalho. |
 | `orch run --headless "prompt"` | Executa uma tarefa sem TUI e termina com status de sucesso/falha. Pode chamar provedores configurados, consumir cota e modificar worktrees. |
 

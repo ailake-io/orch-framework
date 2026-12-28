@@ -17,6 +17,11 @@ class OrchTUI(App):
     Screen {
         layout: vertical;
     }
+    #session-status {
+        height: 1;
+        padding: 0 1;
+        background: $surface;
+    }
     #agents-table {
         height: 9;
         border: solid $accent;
@@ -52,6 +57,7 @@ class OrchTUI(App):
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
+        yield Static("Session ready", id="session-status", markup=False)
         yield DataTable(id="agents-table")
         with Horizontal(id="main-split"):
             with Vertical(id="left-pane"):
@@ -64,7 +70,7 @@ class OrchTUI(App):
                 yield Static("Diff & Git Trailers Inspector (Ctrl+M to Merge)", id="diff-header")
                 yield RichLog(id="diff-view", highlight=True, markup=False)
         yield Input(
-            placeholder="Command: /task <prompt> | @<agent> <msg> | /gate <agent> | /merge <agent>",
+            placeholder="Command: /task <prompt> | @<agent> <msg> | /gate | /merge | /cancel | /history",
             id="command-input",
         )
         yield Footer()
@@ -87,6 +93,18 @@ class OrchTUI(App):
             self.run_worker(self.engine.dispatch_prompt(self.initial_prompt), exclusive=False)
 
     def _refresh_agents_table(self) -> None:
+        status_bar = self.query_one("#session-status", Static)
+        total_cost = self.engine.total_cost_usd()
+        budget = self.engine.config.routing_policy.max_cost_usd
+        budget_text = f" / ${budget:.4f} cap" if budget is not None else ""
+        active = sum(
+            1 for n in self.engine.agents.values() if n.status in {"WORKING", "QUEUED", "ESCALATING"}
+        )
+        status_bar.update(
+            f"Session {self.engine.session_id} | Active: {active}/{len(self.engine.agents)} | "
+            f"Cost: ${total_cost:.4f} (planner ${self.engine.planner_cost_usd:.4f}){budget_text}"
+        )
+
         table = self.query_one("#agents-table", DataTable)
         table.clear()
         for node in self.engine.agents.values():
@@ -149,15 +167,11 @@ class OrchTUI(App):
         if not node:
             return
         bb = self.query_one("#blackboard-log", RichLog)
-        if node.status != "MERGE_READY":
-            bb.write(f"[bold red]Merge blocked for {node.branch}:[/bold red] status is {node.status}, expected MERGE_READY")
-            return
-        ok, msg = await self.engine.wt_manager.merge_branch(node.branch)
+        ok, msg = await self.engine.merge_agent_branch(node.agent_id)
         if ok:
-            node.status = "MERGED"
             bb.write(f"[bold green]Merge Gate passed for {node.branch}:[/bold green] {msg}")
         else:
-            bb.write(f"[bold red]Merge Gate conflict on {node.branch}:[/bold red] {msg}")
+            bb.write(f"[bold red]Merge blocked/failed on {node.branch}:[/bold red] {msg}")
         self._refresh_agents_table()
 
     async def action_run_gate(self, agent_id: str) -> None:
@@ -256,6 +270,44 @@ class OrchTUI(App):
             if agent_id in self.engine.agents:
                 self.engine.agents[agent_id].paused = False
                 bb.write(f"[green]Resumed {agent_id}[/green]")
+
+        elif raw.startswith("/cancel "):
+            agent_id = raw.split(" ", 1)[1].strip()
+            if self.engine.cancel_agent(agent_id):
+                bb.write(f"[yellow]Cancellation requested for {agent_id}[/yellow]")
+            else:
+                bb.write(f"[red]No active turn to cancel for '{agent_id}'[/red]")
+
+        elif raw == "/history" or raw.startswith("/history "):
+            tokens = raw.split()[1:]
+            filters: dict[str, Any] = {}
+            for tok in tokens:
+                key, sep, val = tok.partition("=")
+                if not sep or not val:
+                    continue
+                if key == "agent":
+                    filters["agent_id"] = val
+                elif key in {"provider", "model", "status"}:
+                    filters[key] = val
+                elif key == "file":
+                    filters["file_path"] = val
+                elif key == "session":
+                    filters["session_id"] = val
+            tabs = self.query_one(TabbedContent)
+            tabs.active = "tab-hist"
+            hist = self.query_one("#history-log", RichLog)
+            rows = self.engine.store.query_history(limit=30, **filters)
+            hist.clear()
+            if not rows:
+                hist.write("[dim]No matching history entries.[/dim]")
+            else:
+                for item in rows:
+                    parent = f" parent=#{item['parent_event_id']}" if item.get("parent_event_id") is not None else ""
+                    hist.write(
+                        f"[bold]#{item['event_id']}[/bold] [{item['provider']}/{item['routed_model']}] "
+                        f"([cyan]{item['agent_id']}[/cyan]{parent}): {item['summary']} (${item['cost_usd']:.4f})"
+                    )
+            bb.write(f"[dim]Loaded {len(rows)} history entries (filters={filters or 'none'})[/dim]")
 
         elif raw.startswith("/merge "):
             self.selected_agent_id = raw.split(" ", 1)[1].strip()

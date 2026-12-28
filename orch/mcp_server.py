@@ -147,6 +147,19 @@ class SharedMCPServer:
                     "additionalProperties": False,
                 },
             },
+            {
+                "name": "read_peer_artifact",
+                "description": "Read a non-sensitive file from a peer agent's worktree (secret-redacted)",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "peer_agent_id": {"type": "string", "description": "Target peer agent id"},
+                        "file_path": {"type": "string", "description": "Worktree-relative file path"},
+                    },
+                    "required": ["peer_agent_id", "file_path"],
+                    "additionalProperties": False,
+                },
+            },
         ]
 
     def dispatch_tool(self, agent_id: str, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -228,6 +241,45 @@ class SharedMCPServer:
             finally:
                 self.store.release_lock(relative_path, agent_id)
             return {"ok": True, "written": str(target.relative_to(wt_path))}
+
+        if tool_name == "read_peer_artifact":
+            peer_id = args.get("peer_agent_id")
+            raw_path = args.get("file_path")
+            if not isinstance(peer_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", peer_id):
+                return {"ok": False, "error": "Invalid peer_agent_id"}
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                return {"ok": False, "error": "file_path is required"}
+            worktrees_root = (self.repo_root / ".orch" / "worktrees").resolve()
+            peer_wt = worktrees_root / peer_id
+            try:
+                peer_wt = peer_wt.resolve(strict=True)
+                peer_wt.relative_to(worktrees_root)
+            except (OSError, ValueError):
+                return {"ok": False, "error": "Peer worktree does not exist or escapes the worktree pool"}
+            if not peer_wt.is_dir():
+                return {"ok": False, "error": "Peer worktree is not a directory"}
+            jail = PathJail(peer_wt)
+            try:
+                target = jail.resolve_safe(raw_path, for_write=False)
+            except SecurityViolationError as exc:
+                return {"ok": False, "error": str(exc)}
+            if not target.is_file():
+                return {"ok": False, "error": "Peer artifact file does not exist"}
+            if target.stat().st_size > 128_000:
+                return {"ok": False, "error": "Peer artifact exceeds 128000 byte read limit"}
+            try:
+                content = target.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                return {"ok": False, "error": "Peer artifact is not readable UTF-8 text"}
+            redactor = getattr(self.store, "redactor", None)
+            if redactor is not None:
+                content, _ = redactor.redact(content)
+            return {
+                "ok": True,
+                "peer_agent_id": peer_id,
+                "path": target.relative_to(peer_wt).as_posix(),
+                "content": content,
+            }
 
         return {"ok": False, "error": f"Unknown tool: {tool_name}"}
 

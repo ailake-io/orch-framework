@@ -718,23 +718,57 @@ class BlackboardStore:
             ).fetchone()
         return bytes(row["content"]) if row else None
 
-    def query_history(self, limit: int = 100, *, namespace: str | None = None) -> list[dict[str, Any]]:
+    def query_history(
+        self,
+        limit: int = 100,
+        *,
+        namespace: str | None = None,
+        agent_id: str | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+        session_id: str | None = None,
+        status: str | None = None,
+        file_path: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if namespace:
+            clauses.append("coordination_namespace = ?")
+            params.append(namespace)
+        if agent_id:
+            clauses.append("agent_id = ?")
+            params.append(agent_id)
+        if provider:
+            clauses.append("provider = ?")
+            params.append(provider)
+        if model:
+            clauses.append("(routed_model = ? OR requested_model = ?)")
+            params.extend([model, model])
+        if session_id:
+            clauses.append("session_id = ?")
+            params.append(session_id)
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql_limit = max(limit * 20, 5000) if file_path else limit
+        params.append(sql_limit)
         with self._connect() as conn:
-            if namespace:
-                rows = conn.execute(
-                    "SELECT * FROM model_history WHERE coordination_namespace = ? ORDER BY event_id DESC LIMIT ?",
-                    (namespace, limit),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM model_history ORDER BY event_id DESC LIMIT ?",
-                    (limit,),
-                ).fetchall()
+            rows = conn.execute(
+                f"SELECT * FROM model_history{where} ORDER BY event_id DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
         results = []
+        needle = file_path.strip() if file_path else ""
         for r in rows:
             item = dict(r)
-            item["files_touched"] = json.loads(item.pop("files_touched_json"))
+            files_touched = json.loads(item.pop("files_touched_json"))
+            if needle and not any(needle == touched or needle in touched for touched in files_touched):
+                continue
+            item["files_touched"] = files_touched
             results.append(item)
+            if len(results) >= limit:
+                break
         return results
 
 

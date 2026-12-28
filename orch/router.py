@@ -52,6 +52,8 @@ class TaskNode:
     last_summary: str = ""
     last_output: str = ""  # redacted tail of the last reply (QA verdict lives here)
     gate_failed: bool = False
+    last_history_event_id: int | None = None
+    parent_event_id: int | None = None
 
 
 AGENT_SCOPE = {
@@ -99,11 +101,54 @@ class OrchestratorEngine:
         self._active_agents: set[str] = set()
         self.final_branch: str | None = None
         self.planner_cost_usd: float = 0.0
+        self._last_plan_event_id: int | None = None
+        self._active_tasks: dict[str, asyncio.Task[None]] = {}
         self._worktree_semaphore = asyncio.Semaphore(max(1, config.deployment.worktree_pool_size))
         self._init_default_agents()
 
     def total_cost_usd(self) -> float:
         return self.planner_cost_usd + sum(node.cost_usd for node in self.agents.values())
+
+    def cancel_agent(self, agent_id: str) -> bool:
+        """Request cancellation of an in-flight turn for ``agent_id``."""
+        task = self._active_tasks.get(agent_id)
+        if task is None or task.done():
+            return False
+        task.cancel()
+        return True
+
+    async def merge_agent_branch(self, agent_id: str) -> tuple[bool, str]:
+        """Merge a MERGE_READY agent branch and publish a ``sync_required`` event for peer agents."""
+        node = self.agents.get(agent_id)
+        if node is None:
+            return False, f"Unknown agent '{agent_id}'"
+        if node.status != "MERGE_READY":
+            return False, f"Merge blocked for {node.branch}: status is {node.status}, expected MERGE_READY"
+        ok, msg = await self.wt_manager.merge_branch(node.branch)
+        if not ok:
+            return False, msg
+        node.status = "MERGED"
+        peers = [
+            other.agent_id
+            for other in self.agents.values()
+            if other.agent_id != agent_id and other.status not in {"IDLE", "MERGED"}
+        ]
+        try:
+            await self._publish(
+                agent_id=node.agent_id,
+                provider=node.provider,
+                model=node.model,
+                event_type="sync_required",
+                payload={
+                    "merged_branch": node.branch,
+                    "integration_branch": self.wt_manager.integration_branch or "main",
+                    "affected_agents": peers,
+                    "summary": f"Merged {node.branch}; peers should rebase or refresh from base branch.",
+                },
+            )
+        except Exception:
+            logger.exception("Could not publish sync_required event after merging %s", node.branch)
+        return True, msg
 
     def _budget_exceeded_error(self) -> str | None:
         limit = self.config.routing_policy.max_cost_usd
@@ -221,7 +266,7 @@ class OrchestratorEngine:
                     allow_tools=False,
                 )
             self.planner_cost_usd += result.cost_usd
-            self._record_history(
+            self._last_plan_event_id = self._record_history(
                 HistoryRecord(
                     session_id=self.session_id,
                     task_id=f"P-{uuid.uuid4().hex[:4]}",
@@ -277,6 +322,7 @@ class OrchestratorEngine:
             # Recover instead of giving up: rerun the agent on its own worktree (partial work kept)
             # with the failure in front of it, so it can see what is missing and continue.
             error = node.last_error or str(outcome)
+            node.parent_event_id = node.last_history_event_id or node.parent_event_id
             node.resume_worktree = True
             try:
                 outcome = await self.run_agent_turn(
@@ -308,6 +354,7 @@ class OrchestratorEngine:
             # The developer continues from QA's branch so it sees QA's tests; QA then continues from
             # the developer's fix. Each branch is an ancestor of the other's new base, so both fast-forward.
             developer.base_branch = qa.branch
+            developer.parent_event_id = qa.last_history_event_id or developer.last_history_event_id
             dev_outcome = await self._run_with_recovery(
                 developer, repo_map, objectives[developer.agent_id],
                 extra_instruction=(
@@ -320,6 +367,7 @@ class OrchestratorEngine:
             if not (dev_outcome is None and developer.status == "MERGE_READY"):
                 return dev_outcome if dev_outcome is not None else developer.last_error
             qa.base_branch = developer.branch
+            qa.parent_event_id = developer.last_history_event_id or qa.last_history_event_id
             outcome = await self._run_with_recovery(
                 qa, repo_map, objectives[qa.agent_id],
                 extra_instruction="The developer addressed your rejection. Check the acceptance criteria again.",
@@ -393,6 +441,7 @@ class OrchestratorEngine:
         outcomes: list[object] = []
         objectives: dict[str, str] = {}
         base_branch: str | None = None
+        last_causal_event_id: int | None = self._last_plan_event_id
         for node in nodes:
             part = tasks.get(node.agent_id) or AGENT_SCOPE.get(node.agent_id, node.role)
             objective = (
@@ -422,12 +471,15 @@ class OrchestratorEngine:
                         f"{redacted}"
                     )
             node.base_branch = base_branch
+            node.parent_event_id = last_causal_event_id
             objectives[node.agent_id] = objective
             outcome = await self._run_with_recovery(node, repo_map, objective)
             developer = next((n for n in reversed(nodes[:len(outcomes)]) if not _is_qa(n)), None)
             if _is_qa(node) and developer is not None:
                 outcome = await self._review_rounds(node, developer, repo_map, objectives, outcome)
             outcomes.append(outcome)
+            if node.last_history_event_id is not None:
+                last_causal_event_id = node.last_history_event_id
             if outcome is None and node.status == "MERGE_READY":
                 base_branch = node.branch
             else:
@@ -611,6 +663,7 @@ class OrchestratorEngine:
                         base_branch=node.base_branch,
                     )
                 turn_task = asyncio.create_task(implementation)
+                self._active_tasks[node.agent_id] = turn_task
                 done, _ = await asyncio.wait(
                     {turn_task, lease_task, capacity_task}, return_when=asyncio.FIRST_COMPLETED
                 )
@@ -625,6 +678,37 @@ class OrchestratorEngine:
                 await asyncio.gather(lease_task, return_exceptions=True)
                 await asyncio.gather(capacity_task, return_exceptions=True)
                 await turn_task
+        except asyncio.CancelledError:
+            reason = "Agent turn cancelled by operator."
+            node.status = "CANCELLED"
+            node.last_error = reason
+            try:
+                await self._publish(
+                    agent_id=node.agent_id,
+                    provider=node.provider,
+                    model=node.model,
+                    event_type="turn_cancelled",
+                    payload={"summary": reason},
+                )
+                node.last_history_event_id = self._record_history(
+                    HistoryRecord(
+                        session_id=self.session_id,
+                        task_id=node.task_id,
+                        parent_event_id=node.parent_event_id,
+                        agent_id=node.agent_id,
+                        role=node.role,
+                        provider=node.provider or "unknown",
+                        auth_mode=node.auth_mode or "unknown",
+                        requested_model=node.model or "unknown",
+                        routed_model=node.model or "unknown",
+                        action_type="agent_cancelled",
+                        summary=reason,
+                        status="cancelled",
+                    )
+                )
+            except Exception:
+                logger.exception("Could not persist cancellation for agent %s", node.agent_id)
+            return reason
         except Exception as exc:
             message = f"{type(exc).__name__}: {exc}"
             node.status = "ERROR"
@@ -637,10 +721,11 @@ class OrchestratorEngine:
                     event_type="turn_failed",
                     payload={"error": message},
                 )
-                self._record_history(
+                node.last_history_event_id = self._record_history(
                     HistoryRecord(
                         session_id=self.session_id,
                         task_id=node.task_id,
+                        parent_event_id=node.parent_event_id,
                         agent_id=node.agent_id,
                         role=node.role,
                         provider=node.provider or "unknown",
@@ -673,6 +758,7 @@ class OrchestratorEngine:
                 except Exception:
                     logger.exception("Could not release capacity lease for agent %s", node.agent_id)
             self.mcp.revoke_agent_token(node.agent_id)
+            self._active_tasks.pop(node.agent_id, None)
             self._active_agents.discard(node.agent_id)
         return node.last_error if node.status == "ERROR" else None
 
@@ -900,10 +986,11 @@ class OrchestratorEngine:
             payload={"summary": summary_snippet, "diff_stat": recorded_diff_stat, "merge_gate": gate_message},
         )
 
-        self._record_history(
+        node.last_history_event_id = self._record_history(
             HistoryRecord(
                 session_id=self.session_id,
                 task_id=node.task_id,
+                parent_event_id=node.parent_event_id,
                 agent_id=node.agent_id,
                 role=node.role,
                 provider=result.provider,
@@ -923,15 +1010,15 @@ class OrchestratorEngine:
             )
         )
 
-    def _record_history(self, record: HistoryRecord) -> None:
+    def _record_history(self, record: HistoryRecord) -> int | None:
         if not self.config.history.enabled:
-            return
+            return None
         if record.namespace is None:
             record.namespace = self.coordination_namespace
         if not self.config.history.track_diffs:
             record.files_touched = []
             record.diff_stat = ""
-        self.store.record_history(record)
+        return self.store.record_history(record)
 
 
 def _extract_first_json_object(text: str) -> dict[str, object]:

@@ -15,8 +15,27 @@ class HistoryReporter:
         self.store = store
         self.namespace = namespace
 
-    def summarize_by_model(self) -> list[dict[str, Any]]:
-        rows = self.store.query_history(limit=2000, namespace=self.namespace)
+    def summarize_by_model(
+        self,
+        *,
+        limit: int = 2000,
+        agent_id: str | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+        session_id: str | None = None,
+        status: str | None = None,
+        file_path: str | None = None,
+    ) -> list[dict[str, Any]]:
+        rows = self.store.query_history(
+            limit=limit,
+            namespace=self.namespace,
+            agent_id=agent_id,
+            provider=provider,
+            model=model,
+            session_id=session_id,
+            status=status,
+            file_path=file_path,
+        )
         agg: dict[tuple[str, str], dict[str, Any]] = defaultdict(
             lambda: {
                 "provider": "",
@@ -42,13 +61,33 @@ class HistoryReporter:
             entry["actions"].append(f"[{r['agent_id']}] {r['summary']}")
         return list(agg.values())
 
-    def export_changelog(self, fmt: str = "md") -> str:
-        rows = list(reversed(self.store.query_history(limit=2000, namespace=self.namespace)))
+    def export_changelog(
+        self,
+        fmt: str = "md",
+        *,
+        limit: int = 2000,
+        agent_id: str | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+        session_id: str | None = None,
+        status: str | None = None,
+        file_path: str | None = None,
+    ) -> str:
+        filter_kwargs = {
+            "limit": limit,
+            "agent_id": agent_id,
+            "provider": provider,
+            "model": model,
+            "session_id": session_id,
+            "status": status,
+            "file_path": file_path,
+        }
+        rows = list(reversed(self.store.query_history(namespace=self.namespace, **filter_kwargs)))
         if fmt == "json":
             return json.dumps(rows, indent=2, ensure_ascii=False)
 
         lines = ["# AI Development Audit & Model History Changelog", ""]
-        by_model = self.summarize_by_model()
+        by_model = self.summarize_by_model(**filter_kwargs)
         lines.append("## Summary by Provider & Model")
         lines.append("| Provider | Model | Turns | Prompt Tokens | Cached Tokens | Completion Tokens | Cost (USD) |")
         lines.append("| :--- | :--- | :---: | :---: | :---: | :---: | :---: |")
@@ -61,8 +100,10 @@ class HistoryReporter:
         lines.extend(["", "## Chronological Execution Log", ""])
         for r in rows:
             ts = datetime.fromtimestamp(r["ts"]).strftime("%Y-%m-%d %H:%M:%S")
+            parent_note = f", parent: #{r['parent_event_id']}" if r.get("parent_event_id") is not None else ""
             lines.append(
-                f"- **{ts}** | `{r['provider']}/{r['routed_model']}` (`{r['agent_id']}`, auth: `{r['auth_mode']}`) "
+                f"- **{ts}** | `#{r['event_id']}` `{r['provider']}/{r['routed_model']}` "
+                f"(`{r['agent_id']}`, auth: `{r['auth_mode']}`{parent_note}) "
                 f"— {r['summary']} _(diff: {r['diff_stat'] or 'n/a'})_"
             )
         return "\n".join(lines)

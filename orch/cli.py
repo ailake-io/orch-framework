@@ -96,7 +96,19 @@ def cmd_trust(repo_root: Path) -> None:
     print("Recorded. Any later change to agents.yaml requires running 'orch trust' again.")
 
 
-def cmd_history(repo_root: Path, by_model: bool, export_fmt: str | None) -> None:
+def cmd_history(
+    repo_root: Path,
+    by_model: bool,
+    export_fmt: str | None,
+    *,
+    agent_id: str | None = None,
+    provider: str | None = None,
+    model: str | None = None,
+    session_id: str | None = None,
+    status: str | None = None,
+    file_path: str | None = None,
+    limit: int | None = None,
+) -> None:
     from orch.config import load_config
     from orch.coordination import repository_namespace
     from orch.history import HistoryReporter
@@ -111,20 +123,29 @@ def cmd_history(repo_root: Path, by_model: bool, export_fmt: str | None) -> None
     )
     namespace = repository_namespace(repo_root) if isinstance(store, PostgresBlackboardStore) else None
     reporter = HistoryReporter(store, namespace=namespace)
+    filters = {
+        "agent_id": agent_id,
+        "provider": provider,
+        "model": model,
+        "session_id": session_id,
+        "status": status,
+        "file_path": file_path,
+    }
     try:
         if export_fmt:
-            print(reporter.export_changelog(fmt=export_fmt))
+            print(reporter.export_changelog(fmt=export_fmt, limit=limit or 2000, **filters))
             return
 
         if by_model:
-            summary = reporter.summarize_by_model()
+            summary = reporter.summarize_by_model(limit=limit or 2000, **filters)
             print(json.dumps(summary, indent=2, ensure_ascii=False))
             return
 
-        for item in store.query_history(limit=50, namespace=namespace):
+        for item in store.query_history(limit=limit or 50, namespace=namespace, **filters):
+            parent = f", parent=#{item['parent_event_id']}" if item.get("parent_event_id") is not None else ""
             print(
                 f"#{item['event_id']} | {item['provider']}/{item['routed_model']} "
-                f"({item['agent_id']}, {item['auth_mode']}) -> {item['summary']} "
+                f"({item['agent_id']}, {item['auth_mode']}{parent}) -> {item['summary']} "
                 f"[tokens={item['prompt_tokens']}+{item['completion_tokens']}, cost=${item['cost_usd']:.4f}]"
             )
     finally:
@@ -229,6 +250,13 @@ def main() -> None:
     hist_p = sub.add_parser("history", help="Inspect per-model execution history")
     hist_p.add_argument("--by-model", action="store_true", help="Aggregate tokens, cost, and actions per model")
     hist_p.add_argument("--export", choices=["md", "json"], default=None, help="Export full audit changelog")
+    hist_p.add_argument("--agent", default=None, help="Filter history by agent id")
+    hist_p.add_argument("--provider", default=None, help="Filter history by provider name")
+    hist_p.add_argument("--model", default=None, help="Filter history by requested or routed model name")
+    hist_p.add_argument("--session", default=None, help="Filter history by session id")
+    hist_p.add_argument("--status", default=None, help="Filter history by status (e.g. completed, failed)")
+    hist_p.add_argument("--file", dest="file_path", default=None, help="Filter history by touched file path or substring")
+    hist_p.add_argument("--limit", type=int, default=None, help="Maximum number of history records to include")
 
     args, unknown = parser.parse_known_args()
     repo_root = Path.cwd()
@@ -291,7 +319,20 @@ def main() -> None:
         return
 
     if args.command == "history":
-        cmd_history(repo_root, by_model=args.by_model, export_fmt=args.export)
+        if args.limit is not None and args.limit < 1:
+            parser.error("--limit must be a positive integer")
+        cmd_history(
+            repo_root,
+            by_model=args.by_model,
+            export_fmt=args.export,
+            agent_id=args.agent,
+            provider=args.provider,
+            model=args.model,
+            session_id=args.session,
+            status=args.status,
+            file_path=args.file_path,
+            limit=args.limit,
+        )
         return
 
     if args.command == "workspace":
@@ -390,7 +431,14 @@ def main() -> None:
                 for failure in failures:
                     print(f"  - {failure}")
             elif args.merge and engine.final_branch:
-                merged, message = asyncio.run(engine.wt_manager.merge_branch(engine.final_branch))
+                final_agent = next(
+                    (aid for aid, node in engine.agents.items() if node.branch == engine.final_branch),
+                    None,
+                )
+                if final_agent is not None:
+                    merged, message = asyncio.run(engine.merge_agent_branch(final_agent))
+                else:
+                    merged, message = asyncio.run(engine.wt_manager.merge_branch(engine.final_branch))
                 print(message)
                 if not merged:
                     exit_code = 1
