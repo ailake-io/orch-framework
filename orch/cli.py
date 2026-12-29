@@ -200,10 +200,30 @@ def main() -> None:
     serve_p.add_argument("--port", type=int, default=8766)
     serve_p.add_argument("--certfile")
     serve_p.add_argument("--keyfile")
+    serve_p.add_argument("--ca-file", default=None, help="CA certificate bundle to require client certs (mTLS)")
     serve_p.add_argument(
         "--trusted-proxy", action="store_true",
         help="Allow HTTP on a private interface when a trusted reverse proxy provides HTTPS",
     )
+
+    daemon_p = sub.add_parser("daemon", help="Manage the attachable multi-session orch daemon (Unix socket)")
+    daemon_sub = daemon_p.add_subparsers(dest="daemon_command", required=True)
+    d_start = daemon_sub.add_parser("start", help="Run the multi-session daemon in the foreground")
+    d_start.add_argument("--socket", default=None, help="Unix socket path")
+    d_status = daemon_sub.add_parser("status", help="List active daemon sessions")
+    d_status.add_argument("--socket", default=None, help="Unix socket path")
+    d_create = daemon_sub.add_parser("create", help="Create a session for a Git repository")
+    d_create.add_argument("--repo", default=None, help="Repository path (defaults to cwd)")
+    d_create.add_argument("--socket", default=None, help="Unix socket path")
+    d_dispatch = daemon_sub.add_parser("dispatch", help="Dispatch a task asynchronously to an existing session")
+    d_dispatch.add_argument("--session", required=True, help="Target session id")
+    d_dispatch.add_argument("--prompt", required=True, help="Development task prompt")
+    d_dispatch.add_argument("--roles", default=None, help="Optional comma-separated agent ids")
+    d_dispatch.add_argument("--parallel", action="store_true", help="Run independent agents concurrently in a DAG")
+    d_dispatch.add_argument("--socket", default=None, help="Unix socket path")
+    d_close = daemon_sub.add_parser("close", help="Close and clean up a daemon session")
+    d_close.add_argument("--session", required=True, help="Target session id")
+    d_close.add_argument("--socket", default=None, help="Unix socket path")
 
     mcp_p = sub.add_parser("mcp", help="Run the MCP Blackboard bridge")
     mcp_sub = mcp_p.add_subparsers(dest="mcp_command", required=True)
@@ -233,6 +253,7 @@ def main() -> None:
     web_p.add_argument("--token", default=None, help="Bearer token (required >=32 chars for non-loopback)")
     web_p.add_argument("--certfile", default=None, help="TLS certificate path for HTTPS")
     web_p.add_argument("--keyfile", default=None, help="TLS private key path for HTTPS")
+    web_p.add_argument("--ca-file", default=None, help="CA certificate bundle to require client certs (mTLS)")
     web_p.add_argument("--trusted-proxy", action="store_true", help="Allow HTTP behind a trusted HTTPS reverse proxy")
     web_p.add_argument("--no-browser", action="store_true", help="Print URL without opening a browser")
 
@@ -366,8 +387,34 @@ def main() -> None:
 
         serve_coordination(
             host=args.host, port=args.port, certfile=args.certfile, keyfile=args.keyfile,
-            trusted_proxy=args.trusted_proxy,
+            ca_file=args.ca_file, trusted_proxy=args.trusted_proxy,
         )
+        return
+
+    if args.command == "daemon":
+        from orch.daemon import daemon_request, run_daemon_foreground
+
+        sock_path = Path(args.socket).expanduser() if args.socket else None
+        try:
+            if args.daemon_command == "start":
+                run_daemon_foreground(socket_path=sock_path)
+            elif args.daemon_command == "status":
+                print(json.dumps(daemon_request("list_sessions", socket_path=sock_path), indent=2, ensure_ascii=False))
+            elif args.daemon_command == "create":
+                target_repo = str((Path(args.repo).expanduser() if args.repo else repo_root).resolve())
+                print(json.dumps(daemon_request("create_session", {"repo_root": target_repo}, socket_path=sock_path), indent=2, ensure_ascii=False))
+            elif args.daemon_command == "dispatch":
+                roles = [r.strip() for r in args.roles.split(",") if r.strip()] if args.roles else None
+                res = daemon_request(
+                    "dispatch_task",
+                    {"session_id": args.session, "prompt": args.prompt, "roles": roles, "parallel": args.parallel},
+                    socket_path=sock_path,
+                )
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+            elif args.daemon_command == "close":
+                print(json.dumps(daemon_request("close_session", {"session_id": args.session}, socket_path=sock_path), indent=2, ensure_ascii=False))
+        except (OSError, ValueError, RuntimeError) as exc:
+            parser.error(str(exc))
         return
 
     if args.command == "mcp" and args.mcp_command == "stdio":
@@ -425,6 +472,7 @@ def main() -> None:
                 token=args.token,
                 certfile=args.certfile,
                 keyfile=args.keyfile,
+                ca_file=args.ca_file,
                 trusted_proxy=args.trusted_proxy,
                 open_browser=not args.no_browser,
             )

@@ -74,6 +74,8 @@ orch coordination serve --host 0.0.0.0 --port 8766 \
   --certfile /caminho/fullchain.pem --keyfile /caminho/privkey.pem
 ```
 
+O serviço de coordenação suporta autenticação por token administrativo, ACL SHA-256 (`ORCH_COORDINATION_CLIENTS_FILE`), JWT HS256 (`ORCH_COORDINATION_JWT_SECRET` / `_FILE`) e mTLS (`--ca-file`, com `ORCH_COORDINATION_CLIENT_CERT`/`KEY`/`CA_FILE` nos clientes). Para execução contínua em servidor Linux com múltiplas sessões anexáveis, use `orch daemon start` (socket Unix `0600`, template systemd em [`deploy/orch-daemon.service`](deploy/orch-daemon.service)) e `orch daemon status|create|dispatch|close`. Para Kubernetes (com suporte a `runtimeClassName: gvisor|kata` e mTLS/JWT), consulte [`deploy/k8s/README.md`](deploy/k8s/README.md). Para isolar também agentes CLI em container Docker, defina `security.cli_container_image` em `agents.yaml`.
+
 Para hospedar em um servidor Linux, o projeto inclui uma implantação com Docker Compose e Caddy, que emite e renova o certificado TLS automaticamente. Consulte [`deploy/README.md`](deploy/README.md) para configurar DNS, ACL, segredos persistentes e clientes.
 
 Em cada cliente, configure `ORCH_COORDINATION_URL` com a URL HTTPS e um token próprio de pelo menos 32 caracteres. Sem ACL, `ORCH_COORDINATION_TOKEN` continua aceito como token administrativo legado. Para clientes separados, mantenha esse token apenas no servidor e defina `ORCH_COORDINATION_CLIENTS_FILE` com hashes SHA-256 dos tokens dos clientes:

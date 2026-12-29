@@ -241,10 +241,13 @@ class ControlPlaneWebServer:
         token: str | None = None,
         certfile: str | None = None,
         keyfile: str | None = None,
+        ca_file: str | None = None,
         trusted_proxy: bool = False,
     ) -> None:
         if not 0 <= port <= 65535:
             raise ValueError("port must be between 0 and 65535")
+        if ca_file and not (certfile and keyfile):
+            raise ValueError("--ca-file requires --certfile and --keyfile to enable mTLS")
         is_loopback = host in _LOOPBACK_HOSTS
         if not is_loopback:
             if not token or len(token) < 32:
@@ -257,6 +260,7 @@ class ControlPlaneWebServer:
         self.token = token or secrets.token_urlsafe(32)
         self.certfile = certfile
         self.keyfile = keyfile
+        self.ca_file = ca_file
         self.trusted_proxy = trusted_proxy
         self._is_loopback = is_loopback
         self._loop = asyncio.new_event_loop()
@@ -574,6 +578,10 @@ class ControlPlaneWebServer:
         if self.certfile and self.keyfile:
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             ctx.load_cert_chain(certfile=self.certfile, keyfile=self.keyfile)
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            if self.ca_file:
+                ctx.load_verify_locations(cafile=self.ca_file)
+                ctx.verify_mode = ssl.CERT_REQUIRED
             self._server.socket = ctx.wrap_socket(self._server.socket, server_side=True)
         self._server_thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._server_thread.start()
@@ -601,6 +609,7 @@ def serve_web_control_plane(
     token: str | None = None,
     certfile: str | None = None,
     keyfile: str | None = None,
+    ca_file: str | None = None,
     trusted_proxy: bool = False,
     open_browser: bool = True,
 ) -> None:
@@ -616,6 +625,7 @@ def serve_web_control_plane(
         token=effective_token,
         certfile=certfile,
         keyfile=keyfile,
+        ca_file=ca_file,
         trusted_proxy=trusted_proxy,
     )
     server.start_background()

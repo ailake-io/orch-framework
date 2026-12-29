@@ -1,0 +1,36 @@
+[Unit]
+Description=orch multi-session AI development daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=orch
+Group=orch
+UMask=0077
+RuntimeDirectory=orch-framework
+RuntimeDirectoryMode=0700
+StateDirectory=orch-framework
+StateDirectoryMode=0700
+Environment=XDG_RUNTIME_DIR=/run/orch-framework
+Environment=ORCH_ENV=production
+EnvironmentFile=-/etc/orch/daemon.env
+ExecStart=/usr/local/bin/orch daemon start --socket /run/orch-framework/daemon.sock
+Restart=on-failure
+RestartSec=5
+
+# Systemd sandboxing
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+ReadWritePaths=/run/orch-framework /var/lib/orch-framework /srv/repos
+
+[Install]
+WantedBy=multi-user.target

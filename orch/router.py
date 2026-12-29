@@ -285,30 +285,43 @@ class OrchestratorEngine:
         may_select: bool,
         *,
         parallel_mode: bool = False,
-    ) -> tuple[list[str], dict[str, str], list[str], dict[str, list[str]]]:
+    ) -> tuple[list[str], dict[str, str], list[str], dict[str, list[str]], list[dict[str, str]]]:
         """Planner agent: turn the user's goal into one concrete task per agent plus acceptance criteria.
 
-        When ``parallel_mode`` is enabled, also asks for an acyclic ``depends_on`` map so independent
-        agents can run concurrently. On any failure, falls back safely so planning never blocks a run.
+        When ``parallel_mode`` is enabled, also asks for an acyclic ``depends_on`` map and optional
+        speculative interface ``contracts`` so independent agents can implement against shared specs
+        concurrently. On any failure, falls back safely so planning never blocks a run.
         """
         target = self.config.routing_policy.triage_router
         provider = self.config.resolve_provider(target.provider)
         if provider not in self.config.providers:
-            return candidates, {}, [], {}
+            return candidates, {}, [], {}, []
         model = self.config.resolve_model(provider, target.tier, target.model_override)
         roster = "\n".join(f"- {a}: {AGENT_SCOPE.get(a, self.agents[a].role)}" for a in candidates)
         pick = (
             "only the agent ids this goal really needs, in order"
             if may_select else "all of these agent ids, in this order"
         )
+        want_contracts = parallel_mode and self.config.routing_policy.speculative_contracts
         dag_schema = (
             ', "depends_on": {"<agent id>": ["<prerequisite agent id>", ...]}'
+            + (
+                ', "contracts": [{"key": "<contract name>", "summary": "<shared interface>", "schema": "<signature/payload>"}]'
+                if want_contracts
+                else ""
+            )
             if parallel_mode
             else ""
         )
         dag_hint = (
             " Assign disjoint responsibilities so independent developers can run in parallel, "
             "and list any required ordering in \"depends_on\" (QA should depend on the developers)."
+            + (
+                " Also define concise shared interface contracts in \"contracts\" so parallel agents "
+                "agree on API/type signatures up front."
+                if want_contracts
+                else ""
+            )
             if parallel_mode
             else ""
         )
@@ -372,7 +385,16 @@ class OrchestratorEngine:
         criteria = [str(c)[:300] for c in raw_criteria if c][:20]
         raw_deps = plan.get("depends_on") if isinstance(plan.get("depends_on"), dict) else {}
         dependencies = _sanitize_dag_dependencies(final_agents, raw_deps)
-        return final_agents, tasks, criteria, dependencies
+        raw_contracts = plan.get("contracts") if isinstance(plan.get("contracts"), list) else []
+        contracts: list[dict[str, str]] = []
+        for item in raw_contracts[:10]:
+            if isinstance(item, dict) and (item.get("summary") or item.get("schema")):
+                contracts.append({
+                    "key": str(item.get("key") or f"contract-{len(contracts) + 1}")[:120],
+                    "summary": str(item.get("summary") or "")[:500],
+                    "schema": str(item.get("schema") or "")[:1500],
+                })
+        return final_agents, tasks, criteria, dependencies, contracts
 
     async def _run_with_recovery(self, node: TaskNode, repo_map: str, objective: str,
                                  extra_instruction: str | None = None) -> object:
@@ -510,13 +532,14 @@ class OrchestratorEngine:
         tasks: dict[str, str] = {}
         criteria: list[str] = []
         dependencies: dict[str, list[str]] = {}
+        contracts: list[dict[str, str]] = []
         if policy.planner:
             may_select = not roles and policy.auto_triage and len(selected) > 2
-            selected, tasks, criteria, dependencies = await self._plan(
+            selected, tasks, criteria, dependencies, contracts = await self._plan(
                 user_prompt, selected, repo_map, may_select, parallel_mode=use_parallel
             )
         elif not roles and policy.auto_triage and len(self.agents) > 2:
-            selected, _, _, dependencies = await self._plan(
+            selected, _, _, dependencies, contracts = await self._plan(
                 user_prompt, selected, repo_map, may_select=True, parallel_mode=use_parallel
             )
         nodes = [self.agents[a] for a in selected]
@@ -530,6 +553,7 @@ class OrchestratorEngine:
                 tasks=tasks,
                 acceptance=acceptance,
                 dependencies=dependencies,
+                contracts=contracts,
             )
         # Agents run one after another, each starting from the previous agent's branch, so they build
         # on each other's work instead of producing conflicting copies of the same change.
@@ -616,6 +640,7 @@ class OrchestratorEngine:
         tasks: dict[str, str],
         acceptance: str,
         dependencies: dict[str, list[str]],
+        contracts: list[dict[str, str]] | None = None,
     ) -> list[str]:
         """Run independent agents concurrently in isolated worktrees, combining predecessor branches on fan-in."""
         by_id = {node.agent_id: node for node in nodes}
@@ -626,6 +651,34 @@ class OrchestratorEngine:
             if _is_qa(node) and not explicit and dev_ids:
                 explicit = list(dev_ids)
             deps[node.agent_id] = [d for d in explicit if d in by_id and d != node.agent_id]
+
+        contract_block = ""
+        if contracts:
+            rendered_contracts: list[str] = []
+            for contract in contracts:
+                try:
+                    await self._publish(
+                        agent_id="planner",
+                        provider=self.config.routing_policy.triage_router.provider,
+                        model=self.config.resolve_model(
+                            self.config.routing_policy.triage_router.provider,
+                            self.config.routing_policy.triage_router.tier,
+                        ),
+                        event_type="speculative_contract",
+                        contract_key=contract["key"],
+                        payload={"summary": contract["summary"], "schema": contract["schema"]},
+                    )
+                except Exception:
+                    logger.exception("Could not publish speculative contract %s", contract["key"])
+                line = f"- [{contract['key']}] {contract['summary']}"
+                if contract["schema"]:
+                    line += f"\n  Schema: {contract['schema']}"
+                rendered_contracts.append(line)
+            redacted_contracts, _ = self.store.redactor.redact("\n".join(rendered_contracts))
+            contract_block = (
+                "\n\n=== SPECULATIVE CONTRACTS (shared interfaces agreed up front) ===\n"
+                f"{redacted_contracts}"
+            )
 
         outcomes: dict[str, object] = {}
         objectives: dict[str, str] = {}
@@ -649,6 +702,8 @@ class OrchestratorEngine:
             )
             if acceptance:
                 objective += f"\n\n=== ACCEPTANCE CRITERIA ===\n{acceptance}"
+            if contract_block:
+                objective += contract_block
             if _is_qa(node):
                 objective += (
                     "\n\nYou approve or reject the work. Write tests that check every acceptance criterion; "

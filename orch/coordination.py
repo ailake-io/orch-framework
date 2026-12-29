@@ -24,6 +24,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from orch.jwt_auth import resolve_jwt_secret, verify_hs256_jwt
 from orch.security import sanitized_process_environment
 from orch.storage import (
     BlackboardStore,
@@ -103,12 +104,26 @@ class LocalLeaseCoordinator:
 
 
 class RemoteLeaseCoordinator:
-    def __init__(self, base_url: str, token: str) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        token: str,
+        *,
+        cert: str | tuple[str, str] | None = None,
+        verify: str | bool = True,
+    ) -> None:
         self.base_url = base_url.rstrip("/")
         self.token = token
-        self._client = httpx.Client(timeout=httpx.Timeout(10.0, connect=5.0), limits=httpx.Limits(
-            max_connections=32, max_keepalive_connections=16, keepalive_expiry=30.0
-        ))
+        client_kwargs: dict[str, Any] = {
+            "timeout": httpx.Timeout(10.0, connect=5.0),
+            "limits": httpx.Limits(
+                max_connections=32, max_keepalive_connections=16, keepalive_expiry=30.0
+            ),
+            "verify": verify,
+        }
+        if cert is not None:
+            client_kwargs["cert"] = cert
+        self._client = httpx.Client(**client_kwargs)
 
     def acquire_sync(self, key: str, owner: str, intent: str, ttl_seconds: int) -> tuple[bool, str]:
         result = self._request_sync("/v1/leases/acquire", key=key, owner=owner, intent=intent, ttl_seconds=ttl_seconds)
@@ -324,7 +339,14 @@ def lease_coordinator(repo_root: Path) -> LocalLeaseCoordinator | RemoteLeaseCoo
         raise ValueError("ORCH_COORDINATION_URL must be an absolute http(s) URL")
     if parsed.scheme != "https" and parsed.hostname not in {"localhost", "127.0.0.1", "::1"}:
         raise ValueError("Remote coordination requires HTTPS; plain HTTP is allowed only on localhost")
-    return RemoteLeaseCoordinator(remote_url, token)
+    client_cert = os.getenv("ORCH_COORDINATION_CLIENT_CERT", "").strip()
+    client_key = os.getenv("ORCH_COORDINATION_CLIENT_KEY", "").strip()
+    ca_file = os.getenv("ORCH_COORDINATION_CA_FILE", "").strip()
+    if bool(client_cert) != bool(client_key):
+        raise ValueError("Set both ORCH_COORDINATION_CLIENT_CERT and ORCH_COORDINATION_CLIENT_KEY for mTLS")
+    cert_pair = (client_cert, client_key) if client_cert and client_key else None
+    verify: str | bool = ca_file if ca_file else True
+    return RemoteLeaseCoordinator(remote_url, token, cert=cert_pair, verify=verify)
 
 
 def serve_coordination(
@@ -332,13 +354,19 @@ def serve_coordination(
     port: int = 8766,
     certfile: str | None = None,
     keyfile: str | None = None,
+    ca_file: str | None = None,
     trusted_proxy: bool = False,
 ) -> None:
     token = _coordination_service_token()
     acl_path = os.getenv("ORCH_COORDINATION_CLIENTS_FILE", "").strip()
     clients = _load_clients_file(Path(acl_path).expanduser()) if acl_path else []
+    jwt_secret = resolve_jwt_secret()
+    jwt_issuer = os.getenv("ORCH_COORDINATION_JWT_ISSUER", "").strip() or None
+    jwt_audience = os.getenv("ORCH_COORDINATION_JWT_AUDIENCE", "").strip() or None
     if bool(certfile) != bool(keyfile):
         raise ValueError("Provide both --certfile and --keyfile to enable TLS")
+    if ca_file and not (certfile and keyfile):
+        raise ValueError("--ca-file requires --certfile and --keyfile to enable mTLS")
     try:
         loopback = ipaddress.ip_address(host).is_loopback
     except ValueError:
@@ -397,7 +425,14 @@ def serve_coordination(
                 except Exception:
                     self._respond(503, {"status": "not ready"})
             elif self.path == "/metrics":
-                principal = _authenticate(self.headers.get("Authorization", ""), token, clients)
+                principal = _authenticate(
+                    self.headers.get("Authorization", ""),
+                    token,
+                    clients,
+                    jwt_secret=jwt_secret,
+                    jwt_issuer=jwt_issuer,
+                    jwt_audience=jwt_audience,
+                )
                 if principal is None:
                     self._respond(401, {"error": "unauthorized"})
                     return
@@ -410,7 +445,14 @@ def serve_coordination(
 
         def do_POST(self) -> None:
             self._request_started = time.monotonic()
-            principal = _authenticate(self.headers.get("Authorization", ""), token, clients)
+            principal = _authenticate(
+                self.headers.get("Authorization", ""),
+                token,
+                clients,
+                jwt_secret=jwt_secret,
+                jwt_issuer=jwt_issuer,
+                jwt_audience=jwt_audience,
+            )
             rate_key = principal["id"] if principal else f"unauthenticated:{self._client_ip()}"
             try:
                 allowed, retry_after = allow_request(rate_key, rate_per_minute)
@@ -620,6 +662,9 @@ def serve_coordination(
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(certfile, keyfile)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
+        if ca_file:
+            context.load_verify_locations(cafile=ca_file)
+            context.verify_mode = ssl.CERT_REQUIRED
         # Handshake later in the worker thread (after the per-connection timeout is set): a
         # handshake inside accept() would let one silent client block the whole accept loop.
         server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
@@ -870,7 +915,15 @@ def _load_clients_file(path: Path) -> list[dict[str, Any]]:
     return clients
 
 
-def _authenticate(authorization: str, admin_token: str, clients: list[dict[str, Any]]) -> dict[str, Any] | None:
+def _authenticate(
+    authorization: str,
+    admin_token: str,
+    clients: list[dict[str, Any]],
+    *,
+    jwt_secret: str | None = None,
+    jwt_issuer: str | None = None,
+    jwt_audience: str | None = None,
+) -> dict[str, Any] | None:
     scheme, _, token = authorization.partition(" ")
     if scheme.lower() != "bearer" or not token:
         return None
@@ -880,6 +933,34 @@ def _authenticate(authorization: str, admin_token: str, clients: list[dict[str, 
     for client in clients:
         if hmac.compare_digest(token_hash, client["token_sha256"]):
             return client
+    if jwt_secret and token.count(".") == 2:
+        claims = verify_hs256_jwt(token, jwt_secret, issuer=jwt_issuer, audience=jwt_audience)
+        if claims is None:
+            return None
+        sub = claims.get("sub")
+        namespaces = claims.get("namespaces")
+        permissions = claims.get("permissions")
+        if (
+            not isinstance(sub, str)
+            or not sub.strip()
+            or len(sub) > 80
+            or not isinstance(namespaces, list)
+            or not namespaces
+            or not all(
+                isinstance(v, str) and (v in {"*", "repo:*", "workspace:*"} or _is_valid_namespace(v))
+                for v in namespaces
+            )
+            or not isinstance(permissions, list)
+            or not permissions
+            or not all(isinstance(p, str) for p in permissions)
+            or not set(permissions) <= {"leases", "blackboard", "workspace"}
+        ):
+            return None
+        return {
+            "id": f"jwt:{sub.strip()}",
+            "namespaces": namespaces,
+            "permissions": set(permissions),
+        }
     return None
 
 

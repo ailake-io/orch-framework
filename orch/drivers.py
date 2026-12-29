@@ -9,6 +9,7 @@ import os
 import shutil
 import tempfile
 import time
+import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -512,7 +513,32 @@ class HybridAgentDriver:
         if provider_config and provider_config.binary:
             binary = provider_config.binary
             cmd[0] = binary
-        if shutil.which(binary) is None:
+
+        container_image = self.config.security.cli_container_image
+        container_name: str | None = None
+        if container_image:
+            if shutil.which("docker") is None:
+                if prompt_file:
+                    prompt_file.unlink(missing_ok=True)
+                return DriverResult(
+                    agent_id=agent_id,
+                    provider=provider,
+                    auth_mode=auth_mode,
+                    requested_model=model,
+                    routed_model=model,
+                    output_text="[security.cli_container_image requires 'docker' in PATH]",
+                    success=False,
+                )
+            container_name = f"orch-cli-{uuid.uuid4().hex[:12]}"
+            cmd, env = self._wrap_cli_in_container(
+                cmd=cmd,
+                worktree_path=worktree_path,
+                env=env,
+                image=container_image,
+                container_name=container_name,
+                prompt_file=prompt_file,
+            )
+        elif shutil.which(binary) is None:
             if prompt_file:
                 prompt_file.unlink(missing_ok=True)
             return DriverResult(
@@ -544,6 +570,8 @@ class HybridAgentDriver:
                 prompt_file.unlink(missing_ok=True)
             proc.kill()
             await proc.communicate()
+            if container_name:
+                await self._remove_cli_container(container_name)
             return DriverResult(
                 agent_id=agent_id,
                 provider=provider,
@@ -553,6 +581,14 @@ class HybridAgentDriver:
                 output_text=f"Provider CLI timed out after {int(cli_timeout)} seconds and was terminated.",
                 success=False,
             )
+        except asyncio.CancelledError:
+            if prompt_file:
+                prompt_file.unlink(missing_ok=True)
+            proc.kill()
+            await proc.communicate()
+            if container_name:
+                await self._remove_cli_container(container_name)
+            raise
         if prompt_file:
             prompt_file.unlink(missing_ok=True)
         stdout = out_bytes.decode("utf-8", errors="ignore")
@@ -623,6 +659,61 @@ class HybridAgentDriver:
             success=(proc.returncode == 0),
             rate_limited=rate_limited,
         )
+
+    @staticmethod
+    def _wrap_cli_in_container(
+        *,
+        cmd: list[str],
+        worktree_path: Path,
+        env: dict[str, str],
+        image: str,
+        container_name: str,
+        prompt_file: Path | None = None,
+    ) -> tuple[list[str], dict[str, str]]:
+        """Wrap an agent CLI command inside a hardened Docker container mounting only the worktree."""
+        user = f"{os.getuid()}:{os.getgid()}" if hasattr(os, "getuid") else "1000:1000"
+        wrapped = [
+            "docker", "run", "--rm", "-i",
+            "--name", container_name,
+            "--user", user,
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--pids-limit=256",
+            "-e", "HOME=/tmp",
+            "-v", f"{worktree_path.resolve()}:/workspace",
+            "-w", "/workspace",
+        ]
+        inner_cmd = list(cmd)
+        if prompt_file is not None:
+            wrapped.extend(["-v", f"{prompt_file.resolve()}:/tmp/orch-prompt.md:ro"])
+            inner_cmd = [
+                "/tmp/orch-prompt.md" if part == str(prompt_file) else part
+                for part in inner_cmd
+            ]
+        # Pass selected env variable names without exposing values in argv.
+        skip_keys = {"PATH", "HOME", "TMPDIR", "TMP", "TEMP", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"}
+        for key in sorted(env):
+            if key not in skip_keys:
+                wrapped.extend(["-e", key])
+        wrapped.extend([image, *inner_cmd])
+        return wrapped, env
+
+    @staticmethod
+    async def _remove_cli_container(container_name: str) -> None:
+        try:
+            cleanup = await asyncio.create_subprocess_exec(
+                "docker", "rm", "-f", container_name,
+                env=sanitized_process_environment(),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            try:
+                await asyncio.wait_for(cleanup.communicate(), timeout=5)
+            except TimeoutError:
+                cleanup.kill()
+                await cleanup.communicate()
+        except OSError:
+            pass
 
     @staticmethod
     async def _communicate_streaming(

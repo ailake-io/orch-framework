@@ -1,0 +1,86 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: orch-worker-task
+  namespace: orch
+  labels:
+    app: orch-worker
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        app: orch-worker
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      # Uncomment for microVM / syscall-level sandboxing (gVisor or Kata Containers):
+      # runtimeClassName: gvisor
+      # runtimeClassName: kata
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: worker
+          image: ghcr.io/ailake-io/orch-ai-worker:0.4.0
+          args:
+            - run
+            - --headless
+            - --parallel
+            - "$(ORCH_PROMPT)"
+          env:
+            - name: ORCH_ENV
+              value: production
+            - name: ORCH_FORCE_API_AUTH
+              value: api_key
+            - name: ORCH_TRUST_LOCAL_CONFIG
+              value: "0"
+            - name: ORCH_PROMPT
+              value: "Implement requested feature and verify acceptance tests"
+            - name: ORCH_COORDINATION_URL
+              value: "https://orch-coordination.orch.svc.cluster.local:8766"
+            - name: ORCH_COORDINATION_CA_FILE
+              value: /run/secrets/mtls/ca.crt
+            - name: ORCH_COORDINATION_CLIENT_CERT
+              value: /run/secrets/mtls/tls.crt
+            - name: ORCH_COORDINATION_CLIENT_KEY
+              value: /run/secrets/mtls/tls.key
+          envFrom:
+            - secretRef:
+                name: orch-worker-secrets
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "512Mi"
+            limits:
+              cpu: "2000m"
+              memory: "2Gi"
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+            - name: tmp
+              mountPath: /tmp
+            - name: mtls
+              mountPath: /run/secrets/mtls
+              readOnly: true
+      volumes:
+        - name: workspace
+          emptyDir:
+            sizeLimit: 2Gi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: mtls
+          secret:
+            secretName: orch-worker-mtls
+            defaultMode: 0400
