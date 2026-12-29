@@ -49,10 +49,16 @@ class OrchTUI(App):
         ("ctrl+m", "merge_selected", "Merge Selected"),
     ]
 
-    def __init__(self, engine: OrchestratorEngine, initial_prompt: str | None = None) -> None:
+    def __init__(
+        self,
+        engine: OrchestratorEngine,
+        initial_prompt: str | None = None,
+        initial_parallel: bool = False,
+    ) -> None:
         super().__init__()
         self.engine = engine
         self.initial_prompt = initial_prompt
+        self.initial_parallel = initial_parallel
         self.selected_agent_id: str = next(iter(engine.agents.keys()), "backend")
 
     def compose(self) -> ComposeResult:
@@ -89,8 +95,12 @@ class OrchTUI(App):
         bb.write(f"[bold green]MCP Blackboard active at {self.engine.mcp.url}[/bold green]")
 
         if self.initial_prompt:
-            bb.write(f"[bold cyan]Dispatching task:[/bold cyan] {self.initial_prompt}")
-            self.run_worker(self.engine.dispatch_prompt(self.initial_prompt), exclusive=False)
+            mode_note = " (parallel DAG)" if self.initial_parallel else ""
+            bb.write(f"[bold cyan]Dispatching task{mode_note}:[/bold cyan] {self.initial_prompt}")
+            self.run_worker(
+                self.engine.dispatch_prompt(self.initial_prompt, parallel=self.initial_parallel),
+                exclusive=False,
+            )
 
     def _refresh_agents_table(self) -> None:
         status_bar = self.query_one("#session-status", Static)
@@ -213,8 +223,12 @@ class OrchTUI(App):
 
         if raw.startswith("/task "):
             goal = raw[6:].strip()
-            bb.write(f"[bold cyan]New Task:[/bold cyan] {goal}")
-            self.run_worker(self.engine.dispatch_prompt(goal), exclusive=False)
+            parallel = False
+            if goal.startswith("--parallel "):
+                parallel = True
+                goal = goal[len("--parallel "):].strip()
+            bb.write(f"[bold cyan]New Task{' (parallel DAG)' if parallel else ''}:[/bold cyan] {goal}")
+            self.run_worker(self.engine.dispatch_prompt(goal, parallel=parallel), exclusive=False)
 
         elif raw.startswith("@"):
             parts = raw[1:].split(" ", 1)

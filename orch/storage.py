@@ -316,6 +316,10 @@ class BlackboardStore:
             except RuntimeError:
                 self.unsubscribe(q)
 
+    def _emit_distributed_notification(self, conn: Any, kind: str, metadata: dict[str, Any]) -> None:
+        """Hook overridden by PostgresBlackboardStore to publish lightweight LISTEN/NOTIFY signals."""
+        return
+
     def publish_event(
         self,
         agent_id: str,
@@ -373,6 +377,16 @@ class BlackboardStore:
                     (coordination_namespace,),
                 )
                 conn.execute("COMMIT")
+            self._emit_distributed_notification(
+                conn,
+                "blackboard_event",
+                {
+                    "id": event_id,
+                    "namespace": coordination_namespace,
+                    "event_type": event_type,
+                    "agent_id": agent_id,
+                },
+            )
 
         event_dict = {
             "id": event_id,
@@ -666,6 +680,11 @@ class BlackboardStore:
                 (namespace, run_id, revision, encoded, time.time()),
             )
             conn.execute("COMMIT")
+            self._emit_distributed_notification(
+                conn,
+                "workspace_state",
+                {"namespace": namespace, "run_id": run_id, "revision": revision},
+            )
         return revision
 
     def put_shared_workspace_artifact(
@@ -969,6 +988,48 @@ class PostgresBlackboardStore(BlackboardStore):
 
     def _serialize_key(self, conn: Any, key: str) -> None:
         conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", (key,))
+
+    def _emit_distributed_notification(self, conn: Any, kind: str, metadata: dict[str, Any]) -> None:
+        payload = json.dumps({"kind": kind, **metadata}, ensure_ascii=False, separators=(",", ":"))
+        if len(payload.encode("utf-8")) > 7500:
+            payload = json.dumps({"kind": kind}, separators=(",", ":"))
+        try:
+            conn.execute("SELECT pg_notify(?, ?)", ("orch_events", payload))
+        except Exception:
+            pass
+
+    def listen_notifications(
+        self,
+        *,
+        channel: str = "orch_events",
+        timeout: float = 1.0,
+        max_events: int | None = None,
+        stop_event: Any | None = None,
+    ):
+        """Yield parsed JSON payloads from PostgreSQL LISTEN/NOTIFY on ``channel``."""
+        import re
+
+        import psycopg
+
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,62}", channel):
+            raise ValueError(f"Invalid PostgreSQL NOTIFY channel name: {channel!r}")
+        emitted = 0
+        with psycopg.connect(self.database_url, autocommit=True) as conn:
+            conn.execute(f"LISTEN {channel}")
+            while True:
+                if stop_event is not None and stop_event.is_set():
+                    return
+                for notify in conn.notifies(timeout=timeout):
+                    try:
+                        parsed = json.loads(notify.payload)
+                    except json.JSONDecodeError:
+                        parsed = {"raw": notify.payload}
+                    yield parsed
+                    emitted += 1
+                    if max_events is not None and emitted >= max_events:
+                        return
+                    if stop_event is not None and stop_event.is_set():
+                        return
 
     def storage_size_bytes(self) -> int:
         with self._connect() as conn:

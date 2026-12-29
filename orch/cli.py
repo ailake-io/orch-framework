@@ -166,6 +166,7 @@ def cmd_clean(repo_root: Path, apply: bool) -> None:
         merge_gate=cfg.merge_gate,
         require_merge_gate=cfg.security.require_merge_gate,
         blocked_commands=cfg.security.blocked_commands,
+        shared_cache_paths=cfg.deployment.shared_cache_paths,
     )
     try:
         results = asyncio.run(
@@ -188,6 +189,9 @@ def main() -> None:
 
     clean_p = sub.add_parser("clean", help="Inspect stale managed worktrees; use --apply to remove safe candidates")
     clean_p.add_argument("--apply", action="store_true", help="Remove only clean, merged, unlocked worktrees and branches")
+
+    prewarm_p = sub.add_parser("prewarm", help="Pre-create clean agent worktrees and link configured shared caches")
+    prewarm_p.add_argument("--roles", default=None, help="Optional comma-separated agent ids to prewarm")
 
     coordination_p = sub.add_parser("coordination", help="Run the shared worktree lease service")
     coordination_sub = coordination_p.add_subparsers(dest="coordination_command", required=True)
@@ -215,9 +219,22 @@ def main() -> None:
         help="Comma-separated agent ids to run (e.g. backend,qa); skips automatic agent triage",
     )
     run_p.add_argument(
+        "--parallel", action="store_true",
+        help="Run independent agents concurrently in a DAG instead of strictly sequentially",
+    )
+    run_p.add_argument(
         "--merge", action="store_true",
         help="With --headless: if every agent passes, merge the final branch (it holds all agents' work)",
     )
+
+    web_p = sub.add_parser("web", help="Start the local/authenticated Web UI & REST API control plane")
+    web_p.add_argument("--host", default="127.0.0.1", help="Bind address (default 127.0.0.1)")
+    web_p.add_argument("--port", type=int, default=8768, help="Port (use 0 for a free port)")
+    web_p.add_argument("--token", default=None, help="Bearer token (required >=32 chars for non-loopback)")
+    web_p.add_argument("--certfile", default=None, help="TLS certificate path for HTTPS")
+    web_p.add_argument("--keyfile", default=None, help="TLS private key path for HTTPS")
+    web_p.add_argument("--trusted-proxy", action="store_true", help="Allow HTTP behind a trusted HTTPS reverse proxy")
+    web_p.add_argument("--no-browser", action="store_true", help="Print URL without opening a browser")
 
     workspace_p = sub.add_parser("workspace", help="Coordinate a dependency graph across Git repositories")
     workspace_sub = workspace_p.add_subparsers(dest="workspace_command", required=True)
@@ -301,18 +318,47 @@ def main() -> None:
                 pg_url_set = bool(resolve_postgres_url(cfg.deployment.database_url_env))
             except ValueError:
                 pg_url_set = False
+            from orch.ast_compressor import RepoMapExtractor
+            from orch.telemetry import TelemetryTracer
+
             report["storage"] = {
                 "deployment_mode": cfg.deployment.mode,
                 "production_enforced": is_production_mode(cfg.deployment.mode),
                 "backend": "postgresql" if pg_url_set else "sqlite",
                 "database_url_env": cfg.deployment.database_url_env,
                 "postgres_driver_installed": importlib.util.find_spec("psycopg") is not None,
+                "tree_sitter_installed": RepoMapExtractor.tree_sitter_available(),
+                "otel_installed": TelemetryTracer.otel_available(),
             }
         print(json.dumps(report, indent=2))
         return
 
     if args.command == "clean":
         cmd_clean(repo_root, apply=args.apply)
+        return
+
+    if args.command == "prewarm":
+        from orch.config import load_config
+        from orch.router import OrchestratorEngine
+
+        cfg = load_config(repo_root)
+        engine = OrchestratorEngine(repo_root=repo_root, config=cfg)
+        try:
+            agent_ids = (
+                [r.strip() for r in args.roles.split(",") if r.strip()]
+                if args.roles
+                else list(engine.agents.keys())
+            )
+            results = asyncio.run(
+                engine.wt_manager.prewarm_pool(
+                    agent_ids,
+                    mcp_url=engine.mcp.url,
+                    mcp_transport=cfg.deployment.mcp_transport,
+                )
+            )
+            print(json.dumps(results, indent=2, ensure_ascii=False))
+        finally:
+            engine.stop_services()
         return
 
     if args.command == "coordination" and args.coordination_command == "serve":
@@ -366,6 +412,24 @@ def main() -> None:
             file_path=args.file_path,
             limit=args.limit,
         )
+        return
+
+    if args.command == "web":
+        from orch.web_api import serve_web_control_plane
+
+        try:
+            serve_web_control_plane(
+                repo_root,
+                host=args.host,
+                port=args.port,
+                token=args.token,
+                certfile=args.certfile,
+                keyfile=args.keyfile,
+                trusted_proxy=args.trusted_proxy,
+                open_browser=not args.no_browser,
+            )
+        except (OSError, ValueError, RuntimeError) as exc:
+            parser.error(str(exc))
         return
 
     if args.command == "workspace":
@@ -457,7 +521,8 @@ def main() -> None:
         exit_code = 0
         try:
             roles = [r.strip() for r in args.roles.split(",") if r.strip()] if args.roles else None
-            failures = asyncio.run(engine.dispatch_prompt(prompt, roles=roles))
+            parallel = bool(getattr(args, "parallel", False)) or cfg.routing_policy.parallel
+            failures = asyncio.run(engine.dispatch_prompt(prompt, roles=roles, parallel=parallel))
             if failures:
                 exit_code = 1
                 print("Task failed for one or more agents:")
@@ -486,7 +551,8 @@ def main() -> None:
         except ImportError as exc:
             parser.error(f"TUI dependency missing; install with 'pip install orch-ai[tui]': {exc}")
         engine = OrchestratorEngine(repo_root=repo_root, config=cfg)
-        app = OrchTUI(engine=engine, initial_prompt=prompt)
+        initial_parallel = bool(getattr(args, "parallel", False)) or cfg.routing_policy.parallel
+        app = OrchTUI(engine=engine, initial_prompt=prompt, initial_parallel=initial_parallel)
         app.run()
 
 

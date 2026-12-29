@@ -2,9 +2,76 @@ from __future__ import annotations
 
 import ast
 import fnmatch
+import importlib
 import os
 import re
 from pathlib import Path
+from typing import Any
+
+
+_TREE_SITTER_LANGUAGES: dict[str, str] = {
+    ".ts": "typescript",
+    ".tsx": "tsx",
+    ".js": "javascript",
+    ".jsx": "javascript",
+    ".go": "go",
+    ".rs": "rust",
+    ".java": "java",
+    ".kt": "kotlin",
+    ".cs": "c_sharp",
+    ".rb": "ruby",
+    ".php": "php",
+}
+
+_TS_CONTAINER_TYPES = frozenset({
+    "class_declaration",
+    "class_definition",
+    "interface_declaration",
+    "enum_declaration",
+    "struct_item",
+    "trait_item",
+    "impl_item",
+    "module",
+    "class",
+    "namespace_declaration",
+})
+
+_TS_DECLARATION_TYPES = frozenset({
+    "function_declaration",
+    "function_item",
+    "function_definition",
+    "method_declaration",
+    "method_definition",
+    "method_signature",
+    "public_field_definition",
+    "abstract_method_signature",
+    "type_alias_declaration",
+    "type_declaration",
+    "const_item",
+    "static_item",
+    "constructor_declaration",
+    "method",
+    "singleton_method",
+})
+
+_TS_WRAPPER_TYPES = frozenset({
+    "export_statement",
+    "decorated_definition",
+    "ambient_declaration",
+})
+
+_TS_BODY_TYPES = frozenset({
+    "statement_block",
+    "block",
+    "class_body",
+    "interface_body",
+    "object_type",
+    "enum_body",
+    "declaration_list",
+    "field_declaration_list",
+    "body_statement",
+    "compound_statement",
+})
 
 
 class RepoMapExtractor:
@@ -48,9 +115,104 @@ class RepoMapExtractor:
     }
     MAX_SCANNED_FILES = 3000
 
-    def __init__(self) -> None:
+    def __init__(self, parser_factory: Any | None = None) -> None:
         # Per-file signature cache keyed by (resolved_path, mtime_ns, size): always fresh, avoids re-parsing.
         self._sig_cache: dict[tuple[str, int, int], list[str]] = {}
+        self._parser_factory = parser_factory
+        self._parsers: dict[str, Any] = {}
+
+    @staticmethod
+    def tree_sitter_available() -> bool:
+        try:
+            importlib.import_module("tree_sitter_language_pack")
+            return True
+        except ImportError:
+            return False
+
+    def _get_tree_sitter_parser(self, language: str) -> Any | None:
+        if language in self._parsers:
+            return self._parsers[language]
+        parser = None
+        if self._parser_factory is not None:
+            try:
+                parser = self._parser_factory(language)
+            except Exception:
+                parser = None
+        else:
+            try:
+                pack = importlib.import_module("tree_sitter_language_pack")
+                get_parser = getattr(pack, "get_parser", None)
+                if callable(get_parser):
+                    parser = get_parser(language)
+            except Exception:
+                parser = None
+        self._parsers[language] = parser
+        return parser
+
+    @staticmethod
+    def _node_header(source_bytes: bytes, node: Any) -> str:
+        """Extract a clean one-line declaration header before any body block."""
+        start = getattr(node, "start_byte", 0)
+        end = getattr(node, "end_byte", start)
+        for child in getattr(node, "children", ()):
+            if getattr(child, "type", "") in _TS_BODY_TYPES:
+                end = min(end, getattr(child, "start_byte", end))
+                break
+        snippet = source_bytes[start:end].decode("utf-8", errors="ignore").strip()
+        if "{" in snippet:
+            snippet = snippet.split("{", 1)[0].strip()
+        header = re.sub(r"\s+", " ", snippet).rstrip(";")
+        return header[:180]
+
+    def extract_tree_sitter_signatures(self, source: str, suffix: str) -> list[str]:
+        """Extract structural signatures with tree-sitter when available; empty list triggers regex fallback."""
+        language = _TREE_SITTER_LANGUAGES.get(suffix.lower())
+        if not language:
+            return []
+        parser = self._get_tree_sitter_parser(language)
+        if parser is None:
+            return []
+        source_bytes = source.encode("utf-8", errors="ignore")
+        try:
+            tree = parser.parse(source_bytes)
+        except Exception:
+            return []
+        root = getattr(tree, "root_node", None)
+        if root is None:
+            return []
+
+        lines: list[str] = []
+
+        def visit(node: Any, indent: str, depth: int) -> None:
+            if len(lines) >= 50 or depth > 3:
+                return
+            for child in getattr(node, "children", ()):
+                if len(lines) >= 50:
+                    return
+                ctype = getattr(child, "type", "")
+                if ctype in _TS_WRAPPER_TYPES:
+                    visit(child, indent, depth)
+                    continue
+                if ctype in _TS_CONTAINER_TYPES:
+                    header = self._node_header(source_bytes, child)
+                    if header:
+                        lines.append(f"{indent}{header}:")
+                    for sub in getattr(child, "children", ()):
+                        if getattr(sub, "type", "") in _TS_BODY_TYPES:
+                            visit(sub, indent + "  ", depth + 1)
+                    continue
+                if ctype in _TS_DECLARATION_TYPES:
+                    header = self._node_header(source_bytes, child)
+                    if header:
+                        lines.append(f"{indent}{header}")
+                    continue
+                if ctype in {"lexical_declaration", "variable_declaration"}:
+                    text = self._node_header(source_bytes, child)
+                    if "=>" in text or "function" in text:
+                        lines.append(f"{indent}{text}")
+
+        visit(root, "  ", 0)
+        return lines
 
     @staticmethod
     def _format_py_args(args: ast.arguments) -> str:
@@ -162,11 +324,10 @@ class RepoMapExtractor:
         if cached is not None:
             return cached
         content = path.read_text(encoding="utf-8", errors="ignore")
-        sigs = (
-            self.extract_python_signatures(content)
-            if path.suffix == ".py"
-            else self.extract_generic_signatures(content)
-        )
+        if path.suffix == ".py":
+            sigs = self.extract_python_signatures(content)
+        else:
+            sigs = self.extract_tree_sitter_signatures(content, path.suffix) or self.extract_generic_signatures(content)
         if len(self._sig_cache) > 10_000:
             self._sig_cache.clear()
         self._sig_cache[key] = sigs

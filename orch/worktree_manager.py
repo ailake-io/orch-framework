@@ -8,9 +8,10 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 import uuid
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from orch.config import MergeGateConfig
@@ -29,6 +30,8 @@ class WorktreeSlot:
 class WorktreeManager:
     """Manages isolated Git Worktrees with per-agent author identity and Git Trailers."""
 
+    _FORBIDDEN_CACHE_PARTS = frozenset({".git", ".orch", ".ssh", ".aws", ".azure", ".gnupg", ".kube", ".env"})
+
     def __init__(
         self,
         repo_root: Path,
@@ -36,6 +39,7 @@ class WorktreeManager:
         merge_gate: MergeGateConfig | None = None,
         require_merge_gate: bool = True,
         blocked_commands: list[str] | None = None,
+        shared_cache_paths: list[str] | None = None,
     ) -> None:
         self.repo_root = repo_root.resolve()
         self.base_dir = self.repo_root / ".orch" / "worktrees"
@@ -43,8 +47,100 @@ class WorktreeManager:
         self.merge_gate = merge_gate or MergeGateConfig()
         self.require_merge_gate = require_merge_gate
         self.firewall = ShellFirewall(blocked_commands or [])
+        self.shared_cache_paths = self._normalize_cache_paths(shared_cache_paths or [])
         self.slots: list[WorktreeSlot] = []
         self.integration_branch: str | None = None
+
+    @classmethod
+    def _normalize_cache_paths(cls, raw_paths: list[str]) -> list[str]:
+        normalized: list[str] = []
+        for raw in raw_paths:
+            cleaned = raw.strip().strip("/")
+            path = PurePosixPath(cleaned)
+            if (
+                not cleaned
+                or "\\" in cleaned
+                or "\x00" in cleaned
+                or path.is_absolute()
+                or not path.parts
+                or any(part in {"", ".", ".."} for part in path.parts)
+                or any(part.lower() in cls._FORBIDDEN_CACHE_PARTS or part.lower().startswith(".env.") for part in path.parts)
+            ):
+                raise ValueError(f"Unsafe shared_cache_paths entry: {raw!r}")
+            posix = path.as_posix()
+            if posix not in normalized:
+                normalized.append(posix)
+        return normalized
+
+    def _link_shared_caches(self, wt_path: Path) -> list[str]:
+        """Safely symlink declared dependency/build cache dirs from repo root into a worktree."""
+        linked: list[str] = []
+        for rel in self.shared_cache_paths:
+            source = (self.repo_root / rel).resolve()
+            try:
+                source.relative_to(self.repo_root)
+            except ValueError:
+                continue
+            if not source.is_dir():
+                continue
+            target = wt_path / rel
+            if target.is_symlink():
+                try:
+                    if target.resolve() == source:
+                        linked.append(rel)
+                except OSError:
+                    pass
+                continue
+            if target.exists():
+                continue
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.symlink_to(source, target_is_directory=True)
+                linked.append(rel)
+            except OSError:
+                continue
+        return linked
+
+    async def prewarm_pool(
+        self,
+        agent_ids: list[str],
+        *,
+        mcp_url: str = "stdio://orch-mcp",
+        mcp_transport: str = "stdio",
+    ) -> list[dict[str, Any]]:
+        """Pre-create clean worktrees and link shared caches to reduce first-turn latency."""
+        await self.ensure_repo_initialized()
+        summary: list[dict[str, Any]] = []
+        for agent_id in agent_ids[: max(1, self.pool_size)]:
+            start = time.perf_counter()
+            try:
+                slot = await self.provision_slot(
+                    agent_id=agent_id,
+                    provider="system",
+                    requested_model="prewarm",
+                    routed_model="prewarm",
+                    task_id="prewarm",
+                    mcp_url=mcp_url,
+                    mcp_transport=mcp_transport,
+                )
+                elapsed_ms = round((time.perf_counter() - start) * 1000.0, 2)
+                summary.append({
+                    "agent_id": agent_id,
+                    "branch": slot.branch,
+                    "path": str(slot.path),
+                    "status": "ready",
+                    "latency_ms": elapsed_ms,
+                    "shared_caches": list(self.shared_cache_paths),
+                })
+            except Exception as exc:
+                elapsed_ms = round((time.perf_counter() - start) * 1000.0, 2)
+                summary.append({
+                    "agent_id": agent_id,
+                    "status": "skipped",
+                    "reason": str(exc),
+                    "latency_ms": elapsed_ms,
+                })
+        return summary
 
     async def _git(self, *args: str, cwd: Path | None = None, env: dict[str, str] | None = None) -> tuple[int, str, str]:
         proc = await asyncio.create_subprocess_exec(
@@ -172,6 +268,7 @@ class WorktreeManager:
                         f"Unable to combine prerequisite branch '{extra_branch}' into '{branch_name}': {m_err or m_out}"
                     )
 
+        linked_caches = self._link_shared_caches(resolved_wt_path)
         self._inject_mcp_configs(
             resolved_wt_path,
             mcp_url,
@@ -179,7 +276,15 @@ class WorktreeManager:
             mcp_transport=mcp_transport,
             agent_id=agent_id,
         )
-        self._install_trailer_hook(resolved_wt_path, agent_id, provider, requested_model, routed_model, task_id)
+        self._install_trailer_hook(
+            resolved_wt_path,
+            agent_id,
+            provider,
+            requested_model,
+            routed_model,
+            task_id,
+            shared_cache_links=linked_caches,
+        )
         await self._activate_worktree_hook(resolved_wt_path, agent_id)
 
         slot = WorktreeSlot(slot_id=agent_id, path=resolved_wt_path, branch=branch_name, assigned_agent=agent_id)
@@ -223,7 +328,12 @@ class WorktreeManager:
             if xy[0] in ("R", "C") or xy[1] in ("R", "C"):
                 idx += 1  # skip original path record emitted for renames/copies
             if xy == "??":
-                if not self._is_ignored_untracked(path) and untracked_path is None:
+                cleaned_path = path.rstrip("/")
+                is_shared_cache = (
+                    cleaned_path in self.shared_cache_paths
+                    and (worktree / cleaned_path).is_symlink()
+                )
+                if not is_shared_cache and not self._is_ignored_untracked(path) and untracked_path is None:
                     untracked_path = path
             else:
                 if xy[1] != " ":
@@ -440,6 +550,11 @@ class WorktreeManager:
                 if expected_hash != hashlib.sha256(codex_file.read_bytes()).hexdigest():
                     return False, "runtime file .codex/config.toml was modified; preserving it"
                 to_remove.append(codex_file)
+        for cache_rel in metadata.get("Shared-Cache-Links") or []:
+            if isinstance(cache_rel, str):
+                cache_path = worktree / cache_rel
+                if cache_path.is_symlink():
+                    to_remove.append(cache_path)
         for path in to_remove:
             path.unlink()
         return True, ""
@@ -452,6 +567,8 @@ class WorktreeManager:
         requested_model: str,
         routed_model: str,
         task_id: str,
+        *,
+        shared_cache_links: list[str] | None = None,
     ) -> None:
         meta = {
             "Agent-ID": agent_id,
@@ -459,6 +576,7 @@ class WorktreeManager:
             "Requested-Model": requested_model,
             "Routed-Model": routed_model,
             "Task-ID": task_id,
+            "Shared-Cache-Links": list(shared_cache_links or []),
             "Runtime-File-SHA256": {
                 relative: hashlib.sha256((wt_path / relative).read_bytes()).hexdigest()
                 for relative in (".mcp.json", ".gemini/settings.json", ".codex/config.toml")
@@ -625,8 +743,9 @@ class WorktreeManager:
         task_id: str,
     ) -> str:
         env = self.agent_git_env(slot.assigned_agent or slot.slot_id, provider, routed_model)
+        cache_excludes = [f":!{rel}" for rel in self.shared_cache_paths]
         code, _, err = await self._git(
-            "add", "-A", "--", ".", ":!.mcp.json", ":!.gemini/settings.json", ":!.codex/config.toml", ":!.orch_agent_meta.json", ":!*__pycache__*", ":!*.pyc",
+            "add", "-A", "--", ".", ":!.mcp.json", ":!.gemini/settings.json", ":!.codex/config.toml", ":!.orch_agent_meta.json", ":!*__pycache__*", ":!*.pyc", *cache_excludes,
             cwd=slot.path, env=env,
         )
         if code != 0:
