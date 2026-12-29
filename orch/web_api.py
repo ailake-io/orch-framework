@@ -124,6 +124,14 @@ pre,code{font-family:ui-monospace,SFMono-Regular,monospace;font-size:.86rem}
   <div id="agents" class="grid"></div>
 </section>
 
+<section id="diff-panel" class="panel" style="display:none">
+  <div class="row" style="justify-content:space-between">
+    <h2 id="diff-title">Branch Diff</h2>
+    <button id="close-diff" type="button">Fechar</button>
+  </div>
+  <pre id="diff-content" class="log"></pre>
+</section>
+
 <div class="grid">
   <section class="panel">
     <h2>Blackboard (eventos recentes)</h2>
@@ -150,13 +158,29 @@ const api = async (path, opts={}) => {
 const clsFor = s => s==='MERGE_READY'||s==='MERGED'?'good':s==='ERROR'||s==='CANCELLED'?'bad':s==='WORKING'||s==='QUEUED'||s==='ESCALATING'?'warn':'';
 const el = (tag, cls, text) => {const n=document.createElement(tag); if(cls)n.className=cls; if(text!==undefined)n.textContent=text; return n;};
 
-async function act(agentId, action) {
+async function act(agentId, action, body={}) {
   const msg = document.querySelector('#dispatch-msg');
   try {
-    const res = await api(`/api/agents/${encodeURIComponent(agentId)}/${action}`, {method:'POST', body:'{}'});
+    const res = await api(`/api/agents/${encodeURIComponent(agentId)}/${action}`, {method:'POST', body: JSON.stringify(body)});
     msg.textContent = `${agentId} ${action}: ${res.message || (res.ok ? 'ok' : 'falhou')}`;
     await refresh();
   } catch (e) { msg.textContent = `Erro em ${action}: ${e.message}`; }
+}
+
+async function showDiff(agentId) {
+  const panel = document.querySelector('#diff-panel');
+  const title = document.querySelector('#diff-title');
+  const content = document.querySelector('#diff-content');
+  try {
+    const res = await api(`/api/agents/${encodeURIComponent(agentId)}/diff`);
+    title.textContent = `Diff: ${agentId} (${res.branch})`;
+    content.textContent = res.diff || '(sem diff)';
+    panel.style.display = 'block';
+  } catch (e) {
+    title.textContent = `Diff: ${agentId}`;
+    content.textContent = `Erro: ${e.message}`;
+    panel.style.display = 'block';
+  }
 }
 
 async function refresh() {
@@ -179,12 +203,24 @@ async function refresh() {
       if (a.last_error) card.append(el('div', 'badge bad', a.last_error));
       const btns = el('div', 'row'); btns.style.marginTop = '8px';
       for (const [label, action, disabled] of [
+        ['Diff', 'diff', false],
+        ['Gate', 'gate', a.status === 'WORKING' || a.status === 'QUEUED'],
         ['Merge', 'merge', a.status !== 'MERGE_READY'],
         ['Sync', 'sync', a.status === 'IDLE' || a.status === 'WORKING'],
+        ['Diretiva', 'directive', a.status === 'WORKING' || a.status === 'QUEUED'],
         ['Cancelar', 'cancel', a.status !== 'WORKING' && a.status !== 'QUEUED'],
       ]) {
         const b = el('button', '', label); b.type='button'; b.disabled = disabled;
-        b.addEventListener('click', () => act(a.agent_id, action));
+        if (action === 'diff') {
+          b.addEventListener('click', () => showDiff(a.agent_id));
+        } else if (action === 'directive') {
+          b.addEventListener('click', () => {
+            const instruction = window.prompt(`Diretiva para @${a.agent_id}:`);
+            if (instruction && instruction.trim()) act(a.agent_id, 'directive', {instruction: instruction.trim()});
+          });
+        } else {
+          b.addEventListener('click', () => act(a.agent_id, action));
+        }
         btns.append(b);
       }
       card.append(btns);
@@ -217,9 +253,43 @@ document.querySelector('#task-form').addEventListener('submit', async ev => {
     await refresh();
   } catch (e) { msg.textContent = `Erro: ${e.message}`; }
 });
+document.querySelector('#close-diff').addEventListener('click', () => {
+  document.querySelector('#diff-panel').style.display = 'none';
+});
 document.querySelector('#refresh-btn').addEventListener('click', refresh);
 refresh();
-setInterval(refresh, 2500);
+
+// Live SSE push via authenticated fetch stream (falls back to periodic refresh on reconnect).
+(async function connectStream() {
+  let lastId = 0;
+  while (true) {
+    try {
+      const res = await fetch(`/api/events/stream?after_id=${lastId}`, {
+        cache: 'no-store',
+        headers: {'Authorization': `Bearer ${TOKEN}`}
+      });
+      if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      while (true) {
+        const {done, value} = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, {stream: true});
+        const frames = buf.split('\n\n');
+        buf = frames.pop() || '';
+        for (const frame of frames) {
+          const idMatch = frame.match(/^id:\s*(\d+)/m);
+          if (idMatch) lastId = Math.max(lastId, Number(idMatch[1]));
+          if (/^event:/m.test(frame)) await refresh();
+        }
+      }
+    } catch (_) {}
+    await new Promise(r => setTimeout(r, 3000));
+    await refresh();
+  }
+})();
+setInterval(refresh, 10000);
 </script>
 </body></html>'''
 
@@ -283,6 +353,19 @@ class ControlPlaneWebServer:
     def _run_coro(self, coro: Any, timeout: float = 300.0) -> Any:
         fut = asyncio.run_coroutine_threadsafe(coro, self._loop)
         return fut.result(timeout=timeout)
+
+    async def _subscribe_store(self) -> asyncio.Queue[dict[str, Any]]:
+        return self.engine.store.subscribe()
+
+    async def _unsubscribe_store(self, q: asyncio.Queue[dict[str, Any]]) -> None:
+        self.engine.store.unsubscribe(q)
+
+    @staticmethod
+    async def _wait_store_event(q: asyncio.Queue[dict[str, Any]], timeout: float) -> dict[str, Any] | None:
+        try:
+            return await asyncio.wait_for(q.get(), timeout=timeout)
+        except TimeoutError:
+            return None
 
     def _start_dispatch(self, prompt: str, roles: list[str] | None, parallel: bool) -> bool:
         with self._dispatch_lock:
@@ -459,6 +542,8 @@ class ControlPlaneWebServer:
                     self.end_headers()
                     last_id = after_id
                     sent = 0
+                    # Event-driven push: subscribe on the engine loop so new events wake SSE immediately.
+                    sub_q = parent._run_coro(parent._subscribe_store())
                     try:
                         while True:
                             batch = parent.engine.blackboard.get_delta_events(last_id)
@@ -477,13 +562,40 @@ class ControlPlaneWebServer:
                                     if max_events is not None and sent >= max_events:
                                         return
                             else:
-                                self.wfile.write(b": keepalive\n\n")
-                                self.wfile.flush()
                                 if max_events is not None and sent >= max_events:
                                     return
-                                threading.Event().wait(0.5)
+                                live_ev = parent._run_coro(parent._wait_store_event(sub_q, timeout=15.0))
+                                if live_ev is None:
+                                    self.wfile.write(b": keepalive\n\n")
+                                    self.wfile.flush()
+                                elif live_ev.get("event_type") == "agent_stream":
+                                    chunk = (
+                                        f"event: agent_stream\n"
+                                        f"data: {json.dumps(live_ev, ensure_ascii=False)}\n\n"
+                                    ).encode()
+                                    self.wfile.write(chunk)
+                                    self.wfile.flush()
+                                    sent += 1
+                                    if max_events is not None and sent >= max_events:
+                                        return
                     except (BrokenPipeError, ConnectionResetError, OSError):
                         return
+                    finally:
+                        try:
+                            parent._run_coro(parent._unsubscribe_store(sub_q))
+                        except Exception:
+                            pass
+                    return
+                parts = [p for p in parsed.path.split("/") if p]
+                if len(parts) == 4 and parts[0] == "api" and parts[1] == "agents" and parts[3] == "diff":
+                    agent_id = parts[2]
+                    node = parent.engine.agents.get(agent_id)
+                    if node is None:
+                        self._send_json(404, {"error": f"Unknown agent '{agent_id}'"})
+                        return
+                    diff_text = parent._run_coro(parent.engine.wt_manager.get_branch_diff(node.branch))
+                    redacted_diff, _ = parent.engine.store.redactor.redact(diff_text)
+                    self._send_json(200, {"agent_id": agent_id, "branch": node.branch, "diff": redacted_diff})
                     return
                 if parsed.path == "/api/history":
                     qs = parse_qs(parsed.query)
@@ -561,6 +673,25 @@ class ControlPlaneWebServer:
                     if action == "cancel":
                         cancelled = parent.engine.cancel_agent(agent_id)
                         self._send_json(200, {"ok": cancelled, "message": "Cancellation requested" if cancelled else "Agent is not active"})
+                        return
+                    if action == "gate":
+                        ok, message = parent._run_coro(parent.engine.run_agent_gate(agent_id))
+                        self._send_json(200 if ok else 409, {"ok": ok, "message": message})
+                        return
+                    if action == "directive":
+                        body = self._read_json()
+                        instruction = body.get("instruction") if body else None
+                        if not isinstance(instruction, str) or not instruction.strip():
+                            self._send_json(400, {"error": "instruction must be a non-empty string"})
+                            return
+                        node = parent.engine.agents[agent_id]
+                        asyncio.run_coroutine_threadsafe(
+                            parent.engine.run_agent_turn(
+                                node, extra_instruction=instruction.strip(), continue_session=True
+                            ),
+                            parent._loop,
+                        )
+                        self._send_json(202, {"ok": True, "message": f"Directive dispatched to @{agent_id}"})
                         return
                     if action == "merge":
                         ok, message = parent._run_coro(parent.engine.merge_agent_branch(agent_id))

@@ -21,64 +21,18 @@ import httpx
 from orch.api_workspace import AgentWorkspace
 from orch.config import OrchConfig, provider_endpoint
 from orch.mcp_server import SharedMCPServer
+from orch.pricing import _DEFAULT_MODEL_PRICING, ProviderCircuitBreaker, estimate_cost_usd
 from orch.security import SecretRedactor, sanitized_process_environment
 
 _REAL_ASYNC_CLIENT = httpx.AsyncClient
-
-# Conservative default USD-per-1M-tokens table used when an API does not return `usage.cost`.
-# Operators can override or extend via `routing_policy.model_pricing` in agents.yaml.
-_DEFAULT_MODEL_PRICING: list[tuple[str, tuple[float, float, float]]] = [
-    # (substring match, (input_per_1m, cached_input_per_1m, output_per_1m))
-    ("claude-opus", (15.0, 1.5, 75.0)),
-    ("claude-sonnet", (3.0, 0.3, 15.0)),
-    ("claude-haiku", (0.8, 0.08, 4.0)),
-    ("gemini-2.5-pro", (1.25, 0.31, 10.0)),
-    ("gemini-3.5-flash-lite", (0.075, 0.02, 0.30)),
-    ("gemini-2.5-flash", (0.15, 0.0375, 0.60)),
-    ("gemini-3.5-flash", (0.15, 0.0375, 0.60)),
-    ("gpt-5-mini", (0.25, 0.025, 2.0)),
-    ("gpt-5", (1.25, 0.125, 10.0)),
-    ("gpt-4o-mini", (0.15, 0.075, 0.60)),
-    ("gpt-4o", (2.5, 1.25, 10.0)),
-    ("o3", (2.0, 0.5, 8.0)),
+__all__ = [
+    "DriverResult",
+    "HybridAgentDriver",
+    "ProviderCircuitBreaker",
+    "_DEFAULT_MODEL_PRICING",
+    "apply_text_edits",
+    "estimate_cost_usd",
 ]
-
-
-def estimate_cost_usd(
-    model: str,
-    prompt_tokens: int,
-    cached_tokens: int,
-    completion_tokens: int,
-    custom_pricing: dict[str, dict[str, float]] | None = None,
-) -> float:
-    """Estimate request cost in USD from token counts when the provider does not report cost."""
-    if prompt_tokens <= 0 and completion_tokens <= 0:
-        return 0.0
-    lowered = model.lower()
-    rates: tuple[float, float, float] | None = None
-    if custom_pricing:
-        for key, entry in custom_pricing.items():
-            if key.lower() == lowered or key.lower() in lowered:
-                inp = float(entry.get("input_per_1m", 0.0))
-                cached = float(entry.get("cached_per_1m", inp * 0.25))
-                out = float(entry.get("output_per_1m", 0.0))
-                rates = (inp, cached, out)
-                break
-    if rates is None:
-        for prefix, default_rates in _DEFAULT_MODEL_PRICING:
-            if prefix in lowered:
-                rates = default_rates
-                break
-    if rates is None:
-        return 0.0
-    inp_rate, cached_rate, out_rate = rates
-    billable_cached = max(0, min(cached_tokens, prompt_tokens))
-    uncached_prompt = max(0, prompt_tokens - billable_cached)
-    return (
-        (uncached_prompt * inp_rate)
-        + (billable_cached * cached_rate)
-        + (max(0, completion_tokens) * out_rate)
-    ) / 1_000_000.0
 
 
 @dataclass
@@ -165,6 +119,7 @@ class HybridAgentDriver:
         # Bounded per-agent session memory for direct API calls when continue_session=True.
         self._api_sessions: dict[str, list[dict[str, str]]] = {}
         self._redactor = SecretRedactor()
+        self.circuit_breaker = ProviderCircuitBreaker()
 
     @asynccontextmanager
     async def _http_client(self, timeout: float):
@@ -197,13 +152,22 @@ class HybridAgentDriver:
         prov_cfg = self.config.providers.get(provider)
         return prov_cfg.max_tokens if prov_cfg else 8192
 
-    def _estimate_cost(self, model: str, prompt_tokens: int, cached_tokens: int, completion_tokens: int) -> float:
+    def _estimate_cost(
+        self,
+        model: str,
+        prompt_tokens: int,
+        cached_tokens: int,
+        completion_tokens: int,
+        *,
+        cache_creation_tokens: int = 0,
+    ) -> float:
         return estimate_cost_usd(
             model,
             prompt_tokens,
             cached_tokens,
             completion_tokens,
             custom_pricing=self.config.routing_policy.model_pricing,
+            cache_creation_tokens=cache_creation_tokens,
         )
 
     @staticmethod
@@ -310,6 +274,45 @@ class HybridAgentDriver:
                     "additionalProperties": False,
                 },
             },
+            {
+                "name": "publish_contract",
+                "description": "Publish an API/type contract to the shared Blackboard so peer agents can integrate against it.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "contract_key": {"type": "string", "description": "Short identifier for the contract"},
+                        "summary": {"type": "string", "description": "Concise summary of the interface"},
+                        "schema": {"type": "string", "description": "Optional payload/type signature"},
+                    },
+                    "required": ["summary"],
+                    "additionalProperties": False,
+                },
+            },
+            {
+                "name": "get_delta_events",
+                "description": "Read recent Blackboard events published by peer agents.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "last_seen_id": {"type": "integer", "minimum": 0},
+                    },
+                    "required": [],
+                    "additionalProperties": False,
+                },
+            },
+            {
+                "name": "read_peer_artifact",
+                "description": "Read a non-sensitive UTF-8 file from a peer agent's worktree (secret-redacted).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "peer_agent_id": {"type": "string", "description": "Target peer agent id"},
+                        "file_path": {"type": "string", "description": "Worktree-relative path inside peer worktree"},
+                    },
+                    "required": ["peer_agent_id", "file_path"],
+                    "additionalProperties": False,
+                },
+            },
         ]
 
     @staticmethod
@@ -337,6 +340,21 @@ class HybridAgentDriver:
         auth_mode = prov_cfg.auth if prov_cfg else "api_key"
         start = time.perf_counter()
 
+        is_open, remaining = self.circuit_breaker.is_open(provider)
+        if is_open:
+            return DriverResult(
+                agent_id=agent_id,
+                provider=provider,
+                auth_mode=auth_mode,
+                requested_model=model,
+                routed_model=model,
+                output_text=f"Provider '{provider}' circuit breaker is open ({remaining}s cooldown remaining).",
+                success=False,
+                rate_limited=True,
+                latency_ms=0,
+            )
+
+        transient_error = False
         try:
             if auth_mode in ("cli_login", "openrouter_cli") or (prov_cfg and prov_cfg.command):
                 res = await self._run_cli_headless(
@@ -398,7 +416,8 @@ class HybridAgentDriver:
                         turns.append(entry)
                         if len(turns) > 4:
                             del turns[:-4]
-        except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError) as exc:
+        except httpx.HTTPError as exc:
+            transient_error = True
             res = DriverResult(
                 agent_id=agent_id,
                 provider=provider,
@@ -408,6 +427,21 @@ class HybridAgentDriver:
                 output_text=f"Provider execution failed: {type(exc).__name__}: {exc}",
                 success=False,
             )
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            res = DriverResult(
+                agent_id=agent_id,
+                provider=provider,
+                auth_mode=auth_mode,
+                requested_model=model,
+                routed_model=model,
+                output_text=f"Provider execution failed: {type(exc).__name__}: {exc}",
+                success=False,
+            )
+
+        if res.success:
+            self.circuit_breaker.record_success(provider)
+        elif transient_error or res.rate_limited or any(code in res.output_text for code in ("HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504")):
+            self.circuit_breaker.record_failure(provider)
 
         res.latency_ms = int((time.perf_counter() - start) * 1000)
         return res
@@ -1031,6 +1065,7 @@ End with one short summary line of what you changed."""
             worktree_path, agent_id, self.mcp.store,
             self.config.security.enforce_path_jail, self.config.security.redact_secrets,
             allowed_write_prefixes=allowed_write_prefixes,
+            repo_root=getattr(self.mcp, "repo_root", None),
         )
         words = set(re.findall(r"[a-z0-9_]{3,}", dynamic_prompt.lower()))
         files = sorted(workspace.invoke("list_files", {}).get("files", []),
@@ -1117,6 +1152,7 @@ End with one short summary line of what you changed."""
             worktree_path, agent_id, self.mcp.store,
             self.config.security.enforce_path_jail, self.config.security.redact_secrets,
             allowed_write_prefixes=allowed_write_prefixes,
+            repo_root=getattr(self.mcp, "repo_root", None),
         )
         tools = [
             {"type": "function", "function": spec}
@@ -1256,6 +1292,7 @@ End with one short summary line of what you changed."""
             worktree_path, agent_id, self.mcp.store,
             self.config.security.enforce_path_jail, self.config.security.redact_secrets,
             allowed_write_prefixes=allowed_write_prefixes,
+            repo_root=getattr(self.mcp, "repo_root", None),
         )
         tools = [
             {"name": spec["name"], "description": spec["description"], "input_schema": spec["parameters"]}
@@ -1269,7 +1306,7 @@ End with one short summary line of what you changed."""
             "Content-Type": "application/json",
         }
         messages: list[dict[str, Any]] = [{"role": "user", "content": dynamic_prompt}]
-        prompt_tokens = cached_tokens = completion_tokens = 0
+        prompt_tokens = cached_tokens = cache_creation_tokens = completion_tokens = 0
         files_modified: list[str] = []
         final_text = ""
         max_steps = self._max_tool_steps(provider)
@@ -1296,8 +1333,14 @@ End with one short summary line of what you changed."""
                     )
                 data = resp.json()
                 usage = data.get("usage") or {}
-                prompt_tokens += int(usage.get("input_tokens", 0) or 0)
-                cached_tokens += int(usage.get("cache_read_input_tokens", 0) or 0)
+                uncached_in = int(usage.get("input_tokens", 0) or 0)
+                cache_read = int(usage.get("cache_read_input_tokens", 0) or 0)
+                cache_write = int(usage.get("cache_creation_input_tokens", 0) or 0)
+                # Anthropic reports input_tokens as uncached input only; keep prompt_tokens as total input
+                # (uncached + cache_read) while billing cache_creation_input_tokens separately at 1.25x.
+                prompt_tokens += uncached_in + cache_read
+                cached_tokens += cache_read
+                cache_creation_tokens += cache_write
                 completion_tokens += int(usage.get("output_tokens", 0) or 0)
                 content_blocks = data.get("content") or []
                 final_text += "".join(block.get("text", "") for block in content_blocks if block.get("type") == "text")
@@ -1308,10 +1351,13 @@ End with one short summary line of what you changed."""
                     return DriverResult(
                         agent_id, provider, "api_key", model, model, final_text,
                         files_modified=files_modified,
-                        prompt_tokens=prompt_tokens,
+                        prompt_tokens=prompt_tokens + cache_creation_tokens,
                         cached_tokens=cached_tokens,
                         completion_tokens=completion_tokens,
-                        cost_usd=self._estimate_cost(model, prompt_tokens, cached_tokens, completion_tokens),
+                        cost_usd=self._estimate_cost(
+                            model, prompt_tokens, cached_tokens, completion_tokens,
+                            cache_creation_tokens=cache_creation_tokens,
+                        ),
                         success=bool(final_text.strip()),
                     )
 
@@ -1331,10 +1377,13 @@ End with one short summary line of what you changed."""
             agent_id, provider, "api_key", model, model,
             final_text or f"API tool-call limit ({max_steps}) reached before a final response.",
             files_modified=files_modified,
-            prompt_tokens=prompt_tokens,
+            prompt_tokens=prompt_tokens + cache_creation_tokens,
             cached_tokens=cached_tokens,
             completion_tokens=completion_tokens,
-            cost_usd=self._estimate_cost(model, prompt_tokens, cached_tokens, completion_tokens),
+            cost_usd=self._estimate_cost(
+                model, prompt_tokens, cached_tokens, completion_tokens,
+                cache_creation_tokens=cache_creation_tokens,
+            ),
             success=False,
         )
 
@@ -1354,6 +1403,7 @@ End with one short summary line of what you changed."""
             worktree_path, agent_id, self.mcp.store,
             self.config.security.enforce_path_jail, self.config.security.redact_secrets,
             allowed_write_prefixes=allowed_write_prefixes,
+            repo_root=getattr(self.mcp, "repo_root", None),
         )
 
         def gemini_schema(value: Any) -> Any:
