@@ -6,30 +6,6 @@ import json
 import os
 from pathlib import Path
 
-import yaml
-
-from orch.config import (
-    build_default_config,
-    detect_environment,
-    load_config,
-    sensitive_config_keys,
-    trust_config,
-)
-from orch.coordination import lease_coordinator, repository_namespace, serve_coordination
-from orch.coordination import RemoteLeaseCoordinator
-from orch.history import HistoryReporter
-from orch.router import OrchestratorEngine
-from orch.storage import BlackboardStore
-from orch.worktree_manager import WorktreeManager
-from orch.workspace import (
-    WorkspaceRunner,
-    generate_workspace_plan,
-    load_run_state,
-    merge_workspace_tasks,
-    recover_workspace_merge,
-    render_workspace_status,
-)
-
 
 def _suggest_merge_checks(repo_root: Path) -> list[list[str]]:
     checks: list[list[str]] = []
@@ -64,6 +40,10 @@ def _suggest_merge_checks(repo_root: Path) -> list[list[str]]:
 
 
 def cmd_init(repo_root: Path) -> None:
+    import yaml
+
+    from orch.config import build_default_config, detect_environment, trust_config
+
     orch_dir = repo_root / ".orch"
     orch_dir.mkdir(parents=True, exist_ok=True)
 
@@ -98,6 +78,10 @@ def cmd_init(repo_root: Path) -> None:
 
 
 def cmd_trust(repo_root: Path) -> None:
+    import yaml
+
+    from orch.config import sensitive_config_keys, trust_config
+
     cfg_path = repo_root / "agents.yaml"
     if not cfg_path.is_file():
         raise SystemExit(f"No {cfg_path} to trust")
@@ -112,29 +96,67 @@ def cmd_trust(repo_root: Path) -> None:
     print("Recorded. Any later change to agents.yaml requires running 'orch trust' again.")
 
 
-def cmd_history(repo_root: Path, by_model: bool, export_fmt: str | None) -> None:
+def cmd_history(
+    repo_root: Path,
+    by_model: bool,
+    export_fmt: str | None,
+    *,
+    agent_id: str | None = None,
+    provider: str | None = None,
+    model: str | None = None,
+    session_id: str | None = None,
+    status: str | None = None,
+    file_path: str | None = None,
+    limit: int | None = None,
+) -> None:
+    from orch.config import load_config
+    from orch.coordination import repository_namespace
+    from orch.history import HistoryReporter
+    from orch.storage import PostgresBlackboardStore, create_store
+
     cfg = load_config(repo_root)
-    store = BlackboardStore(repo_root / cfg.deployment.db_path)
-    reporter = HistoryReporter(store)
+    store = create_store(
+        repo_root,
+        db_path=cfg.deployment.db_path,
+        deployment_mode=cfg.deployment.mode,
+        database_url_env=cfg.deployment.database_url_env,
+    )
+    namespace = repository_namespace(repo_root) if isinstance(store, PostgresBlackboardStore) else None
+    reporter = HistoryReporter(store, namespace=namespace)
+    filters = {
+        "agent_id": agent_id,
+        "provider": provider,
+        "model": model,
+        "session_id": session_id,
+        "status": status,
+        "file_path": file_path,
+    }
+    try:
+        if export_fmt:
+            print(reporter.export_changelog(fmt=export_fmt, limit=limit or 2000, **filters))
+            return
 
-    if export_fmt:
-        print(reporter.export_changelog(fmt=export_fmt))
-        return
+        if by_model:
+            summary = reporter.summarize_by_model(limit=limit or 2000, **filters)
+            print(json.dumps(summary, indent=2, ensure_ascii=False))
+            return
 
-    if by_model:
-        summary = reporter.summarize_by_model()
-        print(json.dumps(summary, indent=2, ensure_ascii=False))
-        return
-
-    for item in store.query_history(limit=50):
-        print(
-            f"#{item['event_id']} | {item['provider']}/{item['routed_model']} "
-            f"({item['agent_id']}, {item['auth_mode']}) -> {item['summary']} "
-            f"[tokens={item['prompt_tokens']}+{item['completion_tokens']}, cost=${item['cost_usd']:.4f}]"
-        )
+        for item in store.query_history(limit=limit or 50, namespace=namespace, **filters):
+            parent = f", parent=#{item['parent_event_id']}" if item.get("parent_event_id") is not None else ""
+            print(
+                f"#{item['event_id']} | {item['provider']}/{item['routed_model']} "
+                f"({item['agent_id']}, {item['auth_mode']}{parent}) -> {item['summary']} "
+                f"[tokens={item['prompt_tokens']}+{item['completion_tokens']}, cost=${item['cost_usd']:.4f}]"
+            )
+    finally:
+        store.close()
 
 
 def cmd_clean(repo_root: Path, apply: bool) -> None:
+    from orch.config import load_config
+    from orch.coordination import RemoteLeaseCoordinator, lease_coordinator, repository_namespace
+    from orch.worktree_manager import WorktreeManager
+
     cfg = load_config(repo_root)
     coordinator = lease_coordinator(repo_root)
     namespace = repository_namespace(repo_root)
@@ -178,6 +200,12 @@ def main() -> None:
         "--trusted-proxy", action="store_true",
         help="Allow HTTP on a private interface when a trusted reverse proxy provides HTTPS",
     )
+
+    mcp_p = sub.add_parser("mcp", help="Run the MCP Blackboard bridge")
+    mcp_sub = mcp_p.add_subparsers(dest="mcp_command", required=True)
+    mcp_stdio = mcp_sub.add_parser("stdio", help="Serve JSON-RPC 2.0 MCP tools over stdio for one agent")
+    mcp_stdio.add_argument("--agent", required=True, help="Agent id bound to this stdio MCP session")
+    mcp_stdio.add_argument("--repo", default=None, help="Repository root path (defaults to cwd)")
 
     run_p = sub.add_parser("run", help="Run a development task (TUI or one-shot --headless)")
     run_p.add_argument("prompt", nargs="?", default=None, help="Development task prompt")
@@ -228,6 +256,13 @@ def main() -> None:
     hist_p = sub.add_parser("history", help="Inspect per-model execution history")
     hist_p.add_argument("--by-model", action="store_true", help="Aggregate tokens, cost, and actions per model")
     hist_p.add_argument("--export", choices=["md", "json"], default=None, help="Export full audit changelog")
+    hist_p.add_argument("--agent", default=None, help="Filter history by agent id")
+    hist_p.add_argument("--provider", default=None, help="Filter history by provider name")
+    hist_p.add_argument("--model", default=None, help="Filter history by requested or routed model name")
+    hist_p.add_argument("--session", default=None, help="Filter history by session id")
+    hist_p.add_argument("--status", default=None, help="Filter history by status (e.g. completed, failed)")
+    hist_p.add_argument("--file", dest="file_path", default=None, help="Filter history by touched file path or substring")
+    hist_p.add_argument("--limit", type=int, default=None, help="Maximum number of history records to include")
 
     args, unknown = parser.parse_known_args()
     repo_root = Path.cwd()
@@ -241,6 +276,9 @@ def main() -> None:
         return
 
     if args.command == "doctor":
+        from orch.config import detect_environment, load_config
+        from orch.storage import is_production_mode, resolve_postgres_url
+
         report = detect_environment()
         try:
             cfg = load_config(repo_root)
@@ -256,6 +294,20 @@ def main() -> None:
                     "auth": prov.auth, "api": api, "base_url": base_url, "api_key_env": key_envs[0],
                     "api_key_set": any(os.getenv(v) for v in key_envs), "models": prov.models,
                 })
+            import importlib.util
+
+            pg_url_set = False
+            try:
+                pg_url_set = bool(resolve_postgres_url(cfg.deployment.database_url_env))
+            except ValueError:
+                pg_url_set = False
+            report["storage"] = {
+                "deployment_mode": cfg.deployment.mode,
+                "production_enforced": is_production_mode(cfg.deployment.mode),
+                "backend": "postgresql" if pg_url_set else "sqlite",
+                "database_url_env": cfg.deployment.database_url_env,
+                "postgres_driver_installed": importlib.util.find_spec("psycopg") is not None,
+            }
         print(json.dumps(report, indent=2))
         return
 
@@ -264,17 +316,68 @@ def main() -> None:
         return
 
     if args.command == "coordination" and args.coordination_command == "serve":
+        from orch.coordination import serve_coordination
+
         serve_coordination(
             host=args.host, port=args.port, certfile=args.certfile, keyfile=args.keyfile,
             trusted_proxy=args.trusted_proxy,
         )
         return
 
+    if args.command == "mcp" and args.mcp_command == "stdio":
+        from orch.config import load_config
+        from orch.coordination import CoordinatedBlackboard, RemoteLeaseCoordinator, lease_coordinator, repository_namespace
+        from orch.mcp_server import SharedMCPServer
+        from orch.storage import create_store
+
+        target_root = Path(args.repo).expanduser().resolve() if args.repo else repo_root.resolve()
+        cfg = load_config(target_root)
+        store = create_store(
+            target_root,
+            db_path=cfg.deployment.db_path,
+            deployment_mode=cfg.deployment.mode,
+            database_url_env=cfg.deployment.database_url_env,
+        )
+        coordinator = lease_coordinator(target_root)
+        blackboard = CoordinatedBlackboard(store, coordinator, repository_namespace(target_root))
+        server = SharedMCPServer(store=blackboard, repo_root=target_root, transport="stdio")
+        try:
+            server.serve_stdio(args.agent)
+        except ValueError as exc:
+            parser.error(str(exc))
+        finally:
+            if isinstance(coordinator, RemoteLeaseCoordinator):
+                coordinator.close()
+            store.close()
+        return
+
     if args.command == "history":
-        cmd_history(repo_root, by_model=args.by_model, export_fmt=args.export)
+        if args.limit is not None and args.limit < 1:
+            parser.error("--limit must be a positive integer")
+        cmd_history(
+            repo_root,
+            by_model=args.by_model,
+            export_fmt=args.export,
+            agent_id=args.agent,
+            provider=args.provider,
+            model=args.model,
+            session_id=args.session,
+            status=args.status,
+            file_path=args.file_path,
+            limit=args.limit,
+        )
         return
 
     if args.command == "workspace":
+        from orch.workspace import (
+            WorkspaceRunner,
+            generate_workspace_plan,
+            load_run_state,
+            merge_workspace_tasks,
+            recover_workspace_merge,
+            render_workspace_status,
+        )
+
         manifest_path = Path(args.manifest).expanduser()
         try:
             if args.workspace_command == "run":
@@ -342,6 +445,10 @@ def main() -> None:
     if headless and not prompt:
         parser.error("run --headless requires a task prompt")
 
+    from orch.config import load_config
+    from orch.history import HistoryReporter
+    from orch.router import OrchestratorEngine
+
     cfg = load_config(repo_root)
 
     if headless:
@@ -357,7 +464,14 @@ def main() -> None:
                 for failure in failures:
                     print(f"  - {failure}")
             elif args.merge and engine.final_branch:
-                merged, message = asyncio.run(engine.wt_manager.merge_branch(engine.final_branch))
+                final_agent = next(
+                    (aid for aid, node in engine.agents.items() if node.branch == engine.final_branch),
+                    None,
+                )
+                if final_agent is not None:
+                    merged, message = asyncio.run(engine.merge_agent_branch(final_agent))
+                else:
+                    merged, message = asyncio.run(engine.wt_manager.merge_branch(engine.final_branch))
                 print(message)
                 if not merged:
                     exit_code = 1

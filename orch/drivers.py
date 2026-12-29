@@ -9,16 +9,75 @@ import os
 import shutil
 import tempfile
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from collections.abc import Callable
 
 import httpx
 
 from orch.api_workspace import AgentWorkspace
 from orch.config import OrchConfig, provider_endpoint
 from orch.mcp_server import SharedMCPServer
-from orch.security import sanitized_process_environment
+from orch.security import SecretRedactor, sanitized_process_environment
+
+_REAL_ASYNC_CLIENT = httpx.AsyncClient
+
+# Conservative default USD-per-1M-tokens table used when an API does not return `usage.cost`.
+# Operators can override or extend via `routing_policy.model_pricing` in agents.yaml.
+_DEFAULT_MODEL_PRICING: list[tuple[str, tuple[float, float, float]]] = [
+    # (substring match, (input_per_1m, cached_input_per_1m, output_per_1m))
+    ("claude-opus", (15.0, 1.5, 75.0)),
+    ("claude-sonnet", (3.0, 0.3, 15.0)),
+    ("claude-haiku", (0.8, 0.08, 4.0)),
+    ("gemini-2.5-pro", (1.25, 0.31, 10.0)),
+    ("gemini-3.5-flash-lite", (0.075, 0.02, 0.30)),
+    ("gemini-2.5-flash", (0.15, 0.0375, 0.60)),
+    ("gemini-3.5-flash", (0.15, 0.0375, 0.60)),
+    ("gpt-5-mini", (0.25, 0.025, 2.0)),
+    ("gpt-5", (1.25, 0.125, 10.0)),
+    ("gpt-4o-mini", (0.15, 0.075, 0.60)),
+    ("gpt-4o", (2.5, 1.25, 10.0)),
+    ("o3", (2.0, 0.5, 8.0)),
+]
+
+
+def estimate_cost_usd(
+    model: str,
+    prompt_tokens: int,
+    cached_tokens: int,
+    completion_tokens: int,
+    custom_pricing: dict[str, dict[str, float]] | None = None,
+) -> float:
+    """Estimate request cost in USD from token counts when the provider does not report cost."""
+    if prompt_tokens <= 0 and completion_tokens <= 0:
+        return 0.0
+    lowered = model.lower()
+    rates: tuple[float, float, float] | None = None
+    if custom_pricing:
+        for key, entry in custom_pricing.items():
+            if key.lower() == lowered or key.lower() in lowered:
+                inp = float(entry.get("input_per_1m", 0.0))
+                cached = float(entry.get("cached_per_1m", inp * 0.25))
+                out = float(entry.get("output_per_1m", 0.0))
+                rates = (inp, cached, out)
+                break
+    if rates is None:
+        for prefix, default_rates in _DEFAULT_MODEL_PRICING:
+            if prefix in lowered:
+                rates = default_rates
+                break
+    if rates is None:
+        return 0.0
+    inp_rate, cached_rate, out_rate = rates
+    billable_cached = max(0, min(cached_tokens, prompt_tokens))
+    uncached_prompt = max(0, prompt_tokens - billable_cached)
+    return (
+        (uncached_prompt * inp_rate)
+        + (billable_cached * cached_rate)
+        + (max(0, completion_tokens) * out_rate)
+    ) / 1_000_000.0
 
 
 @dataclass
@@ -101,6 +160,65 @@ class HybridAgentDriver:
     def __init__(self, config: OrchConfig, mcp_server: SharedMCPServer) -> None:
         self.config = config
         self.mcp = mcp_server
+        self._pooled_clients: dict[float, httpx.AsyncClient] = {}
+        # Bounded per-agent session memory for direct API calls when continue_session=True.
+        self._api_sessions: dict[str, list[dict[str, str]]] = {}
+        self._redactor = SecretRedactor()
+
+    @asynccontextmanager
+    async def _http_client(self, timeout: float):
+        """Reuse a persistent HTTP connection pool per timeout; stay compatible with monkeypatched clients."""
+        if httpx.AsyncClient is not _REAL_ASYNC_CLIENT:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                yield client
+            return
+        client = self._pooled_clients.get(timeout)
+        if client is None or client.is_closed:
+            client = httpx.AsyncClient(
+                timeout=timeout,
+                limits=httpx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=30.0),
+            )
+            self._pooled_clients[timeout] = client
+        yield client
+
+    async def aclose(self) -> None:
+        clients = list(self._pooled_clients.values())
+        self._pooled_clients.clear()
+        for client in clients:
+            if not client.is_closed:
+                await client.aclose()
+
+    def _max_tool_steps(self, provider: str) -> int:
+        prov_cfg = self.config.providers.get(provider)
+        return prov_cfg.max_tool_steps if prov_cfg else 32
+
+    def _max_tokens(self, provider: str) -> int:
+        prov_cfg = self.config.providers.get(provider)
+        return prov_cfg.max_tokens if prov_cfg else 8192
+
+    def _estimate_cost(self, model: str, prompt_tokens: int, cached_tokens: int, completion_tokens: int) -> float:
+        return estimate_cost_usd(
+            model,
+            prompt_tokens,
+            cached_tokens,
+            completion_tokens,
+            custom_pricing=self.config.routing_policy.model_pricing,
+        )
+
+    @staticmethod
+    async def _execute_tool_batch(
+        workspace: AgentWorkspace,
+        calls: list[tuple[str, dict[str, Any]]],
+    ) -> list[dict[str, Any]]:
+        """Run purely read-only tool batches in parallel; serialize batches that mutate files."""
+        if len(calls) > 1 and all(name in AgentWorkspace.READ_ONLY_TOOLS for name, _ in calls):
+            return list(
+                await asyncio.gather(*(asyncio.to_thread(workspace.invoke, name, args) for name, args in calls))
+            )
+        results: list[dict[str, Any]] = []
+        for name, args in calls:
+            results.append(await asyncio.to_thread(workspace.invoke, name, args))
+        return results
 
     @staticmethod
     def _workspace_tool_specs() -> list[dict[str, Any]]:
@@ -122,6 +240,20 @@ class HybridAgentDriver:
                         "end_line": {"type": "integer", "minimum": 1},
                     },
                     "required": ["path"],
+                    "additionalProperties": False,
+                },
+            },
+            {
+                "name": "search_code",
+                "description": "Search UTF-8 source files in the assigned worktree using a regex or substring (case-insensitive).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "Regex or literal substring to search for"},
+                        "path": {"type": "string", "description": "Optional worktree-relative file or directory to scope the search"},
+                        "max_results": {"type": "integer", "minimum": 1, "maximum": 100},
+                    },
+                    "required": ["query"],
                     "additionalProperties": False,
                 },
             },
@@ -153,6 +285,30 @@ class HybridAgentDriver:
                     "additionalProperties": False,
                 },
             },
+            {
+                "name": "delete_file",
+                "description": "Delete an existing file inside the assigned worktree.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Worktree-relative path to delete"},
+                    },
+                    "required": ["path"],
+                    "additionalProperties": False,
+                },
+            },
+            {
+                "name": "git_diff",
+                "description": "Inspect git status and uncommitted diff in the assigned worktree to review your changes.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Optional worktree-relative path to scope the diff"},
+                    },
+                    "required": [],
+                    "additionalProperties": False,
+                },
+            },
         ]
 
     @staticmethod
@@ -172,6 +328,9 @@ class HybridAgentDriver:
         dynamic_prompt: str,
         worktree_path: Path,
         continue_session: bool = False,
+        allow_tools: bool = True,
+        on_stream: Callable[[str], None] | None = None,
+        allowed_write_prefixes: list[str] | None = None,
     ) -> DriverResult:
         prov_cfg = self.config.providers.get(provider)
         auth_mode = prov_cfg.auth if prov_cfg else "api_key"
@@ -187,6 +346,7 @@ class HybridAgentDriver:
                     prompt=f"{system_prefix}\n\n{dynamic_prompt}",
                     worktree_path=worktree_path,
                     continue_session=continue_session,
+                    on_stream=on_stream,
                 )
                 if res.rate_limited and self.config.routing_policy.overflow_to_openrouter and os.getenv("OPENROUTER_API_KEY"):
                     or_model = self.config.resolve_model("openrouter", "balanced")
@@ -196,16 +356,47 @@ class HybridAgentDriver:
                         system_prefix=system_prefix,
                         dynamic_prompt=dynamic_prompt,
                         worktree_path=worktree_path,
+                        allow_tools=allow_tools,
+                        allowed_write_prefixes=allowed_write_prefixes,
                     )
             else:
+                effective_prompt = dynamic_prompt
+                if continue_session:
+                    prior_turns = self._api_sessions.get(agent_id, [])
+                    if prior_turns:
+                        history_lines = []
+                        for idx, entry in enumerate(prior_turns, start=1):
+                            files_note = f" (files: {entry['files']})" if entry.get("files") else ""
+                            history_lines.append(f"[Turn {idx}{files_note}] {entry['summary']}")
+                        effective_prompt = (
+                            "=== PREVIOUS SESSION TURNS (for continuity) ===\n"
+                            + "\n".join(history_lines)
+                            + "\n\n"
+                            + dynamic_prompt
+                        )
                 res = await self._run_api(
                     agent_id=agent_id,
                     provider=provider,
                     model=model,
                     system_prefix=system_prefix,
-                    dynamic_prompt=dynamic_prompt,
+                    dynamic_prompt=effective_prompt,
                     worktree_path=worktree_path,
+                    allow_tools=allow_tools,
+                    allowed_write_prefixes=allowed_write_prefixes,
                 )
+                if allow_tools and agent_id != "planner":
+                    clean_out, _ = self._redactor.redact((res.output_text or "").strip())
+                    entry = {
+                        "files": ", ".join(res.files_modified[:20]),
+                        "summary": clean_out[-1200:] if clean_out else ("completed" if res.success else "failed"),
+                    }
+                    if not continue_session:
+                        self._api_sessions[agent_id] = [entry]
+                    else:
+                        turns = self._api_sessions.setdefault(agent_id, [])
+                        turns.append(entry)
+                        if len(turns) > 4:
+                            del turns[:-4]
         except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError) as exc:
             res = DriverResult(
                 agent_id=agent_id,
@@ -229,6 +420,7 @@ class HybridAgentDriver:
         prompt: str,
         worktree_path: Path,
         continue_session: bool,
+        on_stream: Callable[[str], None] | None = None,
     ) -> DriverResult:
         env = sanitized_process_environment({"AGENT_ID": agent_id})
         or_key = os.getenv("OPENROUTER_API_KEY", "")
@@ -333,6 +525,7 @@ class HybridAgentDriver:
                 success=False,
             )
 
+        cli_timeout = prov_cfg.cli_timeout_seconds if prov_cfg else 900.0
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             cwd=str(worktree_path),
@@ -343,8 +536,10 @@ class HybridAgentDriver:
             stderr=asyncio.subprocess.PIPE,
         )
         try:
-            out_bytes, err_bytes = await asyncio.wait_for(proc.communicate(prompt.encode("utf-8")), timeout=900)
-        except asyncio.TimeoutError:
+            out_bytes, err_bytes = await self._communicate_streaming(
+                proc, prompt.encode("utf-8"), timeout=cli_timeout, on_stream=on_stream
+            )
+        except TimeoutError:
             if prompt_file:
                 prompt_file.unlink(missing_ok=True)
             proc.kill()
@@ -355,7 +550,7 @@ class HybridAgentDriver:
                 auth_mode=auth_mode,
                 requested_model=model,
                 routed_model=model,
-                output_text="Provider CLI timed out after 900 seconds and was terminated.",
+                output_text=f"Provider CLI timed out after {int(cli_timeout)} seconds and was terminated.",
                 success=False,
             )
         if prompt_file:
@@ -364,7 +559,8 @@ class HybridAgentDriver:
         stderr = err_bytes.decode("utf-8", errors="ignore")
         if cli == "generic":
             ansi = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-            text = ansi.sub("", stdout).strip()[-16000:]  # planner JSON can be long or ansi.sub("", stderr).strip()[-2000:]
+            # planner JSON can be long; fall back to stderr when stdout is empty (e.g. CLI failure)
+            text = ansi.sub("", stdout).strip()[-16000:] or ansi.sub("", stderr).strip()[-2000:]
             return DriverResult(
                 agent_id, provider, auth_mode, model, model, text,
                 success=proc.returncode == 0,
@@ -428,6 +624,57 @@ class HybridAgentDriver:
             rate_limited=rate_limited,
         )
 
+    @staticmethod
+    async def _communicate_streaming(
+        proc: Any,
+        input_bytes: bytes,
+        *,
+        timeout: float,
+        on_stream: Callable[[str], None] | None = None,
+    ) -> tuple[bytes, bytes]:
+        """Write prompt to stdin and stream stdout lines as they arrive (falls back to communicate() for mocks)."""
+        stdin = getattr(proc, "stdin", None)
+        stdout = getattr(proc, "stdout", None)
+        stderr = getattr(proc, "stderr", None)
+        if stdin is None or stdout is None or not hasattr(stdout, "readline"):
+            return await asyncio.wait_for(proc.communicate(input_bytes), timeout=timeout)
+
+        async def _write_stdin() -> None:
+            try:
+                stdin.write(input_bytes)
+                await stdin.drain()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                try:
+                    stdin.close()
+                except OSError:
+                    pass
+
+        async def _read_stdout() -> bytes:
+            chunks: list[bytes] = []
+            while True:
+                line = await stdout.readline()
+                if not line:
+                    break
+                chunks.append(line)
+                if on_stream is not None:
+                    try:
+                        on_stream(line.decode("utf-8", errors="ignore"))
+                    except Exception:
+                        pass
+            return b"".join(chunks)
+
+        async def _read_stderr() -> bytes:
+            return await stderr.read() if stderr is not None else b""
+
+        async def _run() -> tuple[bytes, bytes]:
+            _, out, err = await asyncio.gather(_write_stdin(), _read_stdout(), _read_stderr())
+            await proc.wait()
+            return out, err
+
+        return await asyncio.wait_for(_run(), timeout=timeout)
+
     async def _docker_sandbox_available(self) -> tuple[bool, str]:
         docker = shutil.which("docker")
         if docker is None:
@@ -443,7 +690,7 @@ class HybridAgentDriver:
                 stderr=asyncio.subprocess.PIPE,
             )
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=3)
-        except (OSError, asyncio.TimeoutError) as exc:
+        except (TimeoutError, OSError) as exc:
             return False, f"Docker daemon check failed ({type(exc).__name__})"
         if proc.returncode != 0:
             detail = stderr.decode("utf-8", errors="replace").strip()
@@ -457,9 +704,25 @@ class HybridAgentDriver:
         return prov_cfg.timeout_seconds if prov_cfg else 120.0
 
     async def _run_openrouter_api(
-        self, agent_id: str, model: str, system_prefix: str, dynamic_prompt: str, worktree_path: Path,
+        self,
+        agent_id: str,
+        model: str,
+        system_prefix: str,
+        dynamic_prompt: str,
+        worktree_path: Path,
+        allow_tools: bool = True,
+        allowed_write_prefixes: list[str] | None = None,
     ) -> DriverResult:
-        return await self._run_api(agent_id, "openrouter", model, system_prefix, dynamic_prompt, worktree_path)
+        return await self._run_api(
+            agent_id,
+            "openrouter",
+            model,
+            system_prefix,
+            dynamic_prompt,
+            worktree_path,
+            allow_tools=allow_tools,
+            allowed_write_prefixes=allowed_write_prefixes,
+        )
 
     async def _run_api(
         self,
@@ -469,6 +732,8 @@ class HybridAgentDriver:
         system_prefix: str,
         dynamic_prompt: str,
         worktree_path: Path,
+        allow_tools: bool = True,
+        allowed_write_prefixes: list[str] | None = None,
     ) -> DriverResult:
         """Any provider: the wire protocol, base URL and key variable come from its config."""
         prov_cfg = self.config.providers.get(provider)
@@ -484,17 +749,24 @@ class HybridAgentDriver:
         if not api_key and host not in ("localhost", "127.0.0.1", "::1"):
             return self._missing_key_result(agent_id, provider, model, key_envs[0])
 
+        if not allow_tools:
+            return await self._run_plain_completion(
+                agent_id, provider, api, base_url, api_key, model, system_prefix, dynamic_prompt
+            )
         if prov_cfg and not prov_cfg.tools:
             return await self._run_text_protocol(
-                agent_id, provider, api, base_url, api_key, model, system_prefix, dynamic_prompt, worktree_path
+                agent_id, provider, api, base_url, api_key, model, system_prefix, dynamic_prompt, worktree_path,
+                allowed_write_prefixes=allowed_write_prefixes,
             )
         if api == "anthropic":
             return await self._run_anthropic_tools(
-                agent_id, provider, model, system_prefix, dynamic_prompt, worktree_path, api_key, base_url=base_url
+                agent_id, provider, model, system_prefix, dynamic_prompt, worktree_path, api_key, base_url=base_url,
+                allowed_write_prefixes=allowed_write_prefixes,
             )
         if api == "gemini":
             return await self._run_gemini_tools(
-                agent_id, provider, model, system_prefix, dynamic_prompt, worktree_path, api_key, base_url=base_url
+                agent_id, provider, model, system_prefix, dynamic_prompt, worktree_path, api_key, base_url=base_url,
+                allowed_write_prefixes=allowed_write_prefixes,
             )
         headers = {"Content-Type": "application/json"}
         if api_key:
@@ -519,6 +791,7 @@ class HybridAgentDriver:
             api_key=api_key,
             url=f"{base_url}/chat/completions",
             headers=headers,
+            allowed_write_prefixes=allowed_write_prefixes,
             **extra,
         )
         if (
@@ -532,12 +805,103 @@ class HybridAgentDriver:
         ):
             # The model rejected tool calling: redo the turn through the plain-text edit protocol.
             fallback = await self._run_text_protocol(
-                agent_id, provider, api, base_url, api_key, model, system_prefix, dynamic_prompt, worktree_path
+                agent_id, provider, api, base_url, api_key, model, system_prefix, dynamic_prompt, worktree_path,
+                allowed_write_prefixes=allowed_write_prefixes,
             )
             fallback.prompt_tokens += result.prompt_tokens
             fallback.completion_tokens += result.completion_tokens
             return fallback
         return result
+
+    async def _run_plain_completion(
+        self,
+        agent_id: str,
+        provider: str,
+        api: str,
+        base_url: str,
+        api_key: str,
+        model: str,
+        system_prefix: str,
+        dynamic_prompt: str,
+    ) -> DriverResult:
+        """Single-shot text completion without workspace tools (used by planner/triage calls)."""
+        max_tokens = self._max_tokens(provider)
+        if api == "anthropic":
+            url = f"{base_url}/v1/messages"
+            headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01", "Content-Type": "application/json"}
+            payload: dict[str, Any] = {
+                "model": model,
+                "max_tokens": max_tokens,
+                "system": [{"type": "text", "text": system_prefix, "cache_control": {"type": "ephemeral"}}],
+                "messages": [{"role": "user", "content": dynamic_prompt}],
+            }
+        elif api == "gemini":
+            url = f"{base_url}/models/{model}:generateContent"
+            headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
+            payload = {
+                "systemInstruction": {"parts": [{"text": system_prefix}]},
+                "contents": [{"role": "user", "parts": [{"text": dynamic_prompt}]}],
+            }
+        else:
+            url = f"{base_url}/chat/completions"
+            headers = {"Content-Type": "application/json"}
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
+            payload = {
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": system_prefix},
+                    {"role": "user", "content": dynamic_prompt},
+                ],
+            }
+        async with self._http_client(self._http_timeout(provider)) as client:
+            resp = await _post_with_retry(client, url, payload, headers)
+        if resp.status_code >= 400:
+            return DriverResult(
+                agent_id, provider, "api_key", model, model,
+                f"{provider} HTTP {resp.status_code}: {resp.text[:300]}",
+                success=False,
+                rate_limited=(resp.status_code == 429),
+            )
+        data = resp.json()
+        routed_model = data.get("model", model)
+        cost_usd = 0.0
+        cached_tokens = 0
+        if api == "anthropic":
+            text = "".join(b.get("text", "") for b in data.get("content", []) if isinstance(b, dict))
+            usage = data.get("usage") or {}
+            prompt_tokens = int(usage.get("input_tokens", 0) or 0)
+            cached_tokens = int(usage.get("cache_read_input_tokens", 0) or 0)
+            completion_tokens = int(usage.get("output_tokens", 0) or 0)
+        elif api == "gemini":
+            parts = ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts", [])
+            text = "".join(part.get("text", "") for part in parts if isinstance(part, dict))
+            usage = data.get("usageMetadata") or {}
+            prompt_tokens = int(usage.get("promptTokenCount", 0) or 0)
+            cached_tokens = int(usage.get("cachedContentTokenCount", 0) or 0)
+            completion_tokens = int(usage.get("candidatesTokenCount", 0) or 0)
+        else:
+            text = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+            usage = data.get("usage") or {}
+            prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
+            cached_tokens = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0) or 0)
+            completion_tokens = int(usage.get("completion_tokens", 0) or 0)
+            cost_usd = float(usage.get("cost", 0.0) or 0.0)
+        if cost_usd == 0.0:
+            cost_usd = self._estimate_cost(routed_model, prompt_tokens, cached_tokens, completion_tokens)
+        return DriverResult(
+            agent_id=agent_id,
+            provider=provider,
+            auth_mode="api_key",
+            requested_model=model,
+            routed_model=routed_model,
+            output_text=text,
+            prompt_tokens=prompt_tokens,
+            cached_tokens=cached_tokens,
+            completion_tokens=completion_tokens,
+            cost_usd=cost_usd,
+            success=bool(text.strip()),
+        )
 
     _TEXT_PROTOCOL = """
 You cannot call tools. Reply with file changes in exactly these blocks (anything else is ignored):
@@ -569,11 +933,13 @@ End with one short summary line of what you changed."""
         dynamic_prompt: str,
         worktree_path: Path,
         max_context_chars: int = 40_000,
+        allowed_write_prefixes: list[str] | None = None,
     ) -> DriverResult:
         """For models without tool calling: send relevant files inline, apply edits parsed from the reply."""
         workspace = AgentWorkspace(
             worktree_path, agent_id, self.mcp.store,
             self.config.security.enforce_path_jail, self.config.security.redact_secrets,
+            allowed_write_prefixes=allowed_write_prefixes,
         )
         words = set(re.findall(r"[a-z0-9_]{3,}", dynamic_prompt.lower()))
         files = sorted(workspace.invoke("list_files", {}).get("files", []),
@@ -610,7 +976,7 @@ End with one short summary line of what you changed."""
                 headers["Authorization"] = f"Bearer {api_key}"
             payload = {"model": model, "messages": [
                 {"role": "system", "content": system_prefix}, {"role": "user", "content": user}]}
-        async with httpx.AsyncClient(timeout=self._http_timeout(provider)) as client:
+        async with self._http_client(self._http_timeout(provider)) as client:
             resp = await _post_with_retry(client, url, payload, headers)
         if resp.status_code >= 400:
             return DriverResult(agent_id, provider, "api_key", model, model,
@@ -632,9 +998,12 @@ End with one short summary line of what you changed."""
         modified, errors = apply_text_edits(workspace, text)
         summary = text.strip().splitlines()[-1] if text.strip() else ""
         output = summary + ("\nEdit errors:\n" + "\n".join(errors) if errors else "")
+        prompt_t = int(tokens[0] or 0)
+        comp_t = int(tokens[1] or 0)
         return DriverResult(
             agent_id, provider, "api_key", model, model, output.strip(), files_modified=modified,
-            prompt_tokens=int(tokens[0] or 0), completion_tokens=int(tokens[1] or 0),
+            prompt_tokens=prompt_t, completion_tokens=comp_t,
+            cost_usd=self._estimate_cost(model, prompt_t, 0, comp_t),
             success=bool(modified) or not errors,
         )
 
@@ -651,10 +1020,12 @@ End with one short summary line of what you changed."""
         headers: dict[str, str],
         models: list[str] | None = None,
         provider_sort: str | None = None,
+        allowed_write_prefixes: list[str] | None = None,
     ) -> DriverResult:
         workspace = AgentWorkspace(
             worktree_path, agent_id, self.mcp.store,
             self.config.security.enforce_path_jail, self.config.security.redact_secrets,
+            allowed_write_prefixes=allowed_write_prefixes,
         )
         tools = [
             {"type": "function", "function": spec}
@@ -670,8 +1041,9 @@ End with one short summary line of what you changed."""
         routed_model = model
         final_text = ""
 
-        async with httpx.AsyncClient(timeout=self._http_timeout(provider)) as client:
-            for _ in range(12):
+        max_steps = self._max_tool_steps(provider)
+        async with self._http_client(self._http_timeout(provider)) as client:
+            for _ in range(max_steps):
                 payload: dict[str, Any] = {
                     "model": model,
                     "messages": messages,
@@ -709,6 +1081,11 @@ End with one short summary line of what you changed."""
                 final_text = self._content_text(message.get("content") or message.get("refusal")) or final_text
                 calls = message.get("tool_calls") or []
                 if not calls:
+                    if choice.get("finish_reason") == "length":
+                        final_text = f"{final_text}\n[Warning: response reached max_tokens limit]".strip()
+                    effective_cost = cost_usd or self._estimate_cost(
+                        routed_model, prompt_tokens, cached_tokens, completion_tokens
+                    )
                     return DriverResult(
                         agent_id=agent_id,
                         provider=provider,
@@ -720,18 +1097,21 @@ End with one short summary line of what you changed."""
                         prompt_tokens=prompt_tokens,
                         cached_tokens=cached_tokens,
                         completion_tokens=completion_tokens,
-                        cost_usd=cost_usd,
+                        cost_usd=effective_cost,
                         success=bool(final_text.strip()),
                     )
 
+                parsed_calls: list[tuple[str, dict[str, Any]]] = []
                 for call in calls:
                     function = call.get("function") or {}
                     try:
                         arguments = json.loads(function.get("arguments") or "{}")
                     except json.JSONDecodeError:
                         arguments = {}
-                    result = await asyncio.to_thread(workspace.invoke, function.get("name", ""), arguments)
-                    if function.get("name") in ("write_file", "edit_file") and result.get("ok"):
+                    parsed_calls.append((function.get("name", ""), arguments))
+                batch_results = await self._execute_tool_batch(workspace, parsed_calls)
+                for call, (tool_name, _args), result in zip(calls, parsed_calls, batch_results, strict=True):
+                    if tool_name in ("write_file", "edit_file", "delete_file") and result.get("ok"):
                         files_modified.append(result["path"])
                     messages.append(
                         {
@@ -741,18 +1121,19 @@ End with one short summary line of what you changed."""
                         }
                     )
 
+        effective_cost = cost_usd or self._estimate_cost(routed_model, prompt_tokens, cached_tokens, completion_tokens)
         return DriverResult(
             agent_id=agent_id,
             provider=provider,
             auth_mode="api_key",
             requested_model=model,
             routed_model=routed_model,
-            output_text=final_text or "API tool-call limit reached before a final response.",
+            output_text=final_text or f"API tool-call limit ({max_steps}) reached before a final response.",
             files_modified=files_modified,
             prompt_tokens=prompt_tokens,
             cached_tokens=cached_tokens,
             completion_tokens=completion_tokens,
-            cost_usd=cost_usd,
+            cost_usd=effective_cost,
             success=False,
         )
 
@@ -778,15 +1159,19 @@ End with one short summary line of what you changed."""
         worktree_path: Path,
         api_key: str,
         base_url: str = "",
+        allowed_write_prefixes: list[str] | None = None,
     ) -> DriverResult:
         workspace = AgentWorkspace(
             worktree_path, agent_id, self.mcp.store,
             self.config.security.enforce_path_jail, self.config.security.redact_secrets,
+            allowed_write_prefixes=allowed_write_prefixes,
         )
         tools = [
             {"name": spec["name"], "description": spec["description"], "input_schema": spec["parameters"]}
             for spec in self._workspace_tool_specs()
         ]
+        if tools:
+            tools[-1]["cache_control"] = {"type": "ephemeral"}
         headers = {
             "x-api-key": api_key,
             "anthropic-version": "2023-06-01",
@@ -796,12 +1181,14 @@ End with one short summary line of what you changed."""
         prompt_tokens = cached_tokens = completion_tokens = 0
         files_modified: list[str] = []
         final_text = ""
+        max_steps = self._max_tool_steps(provider)
+        max_tokens = self._max_tokens(provider)
 
-        async with httpx.AsyncClient(timeout=self._http_timeout("claude")) as client:
-            for _ in range(12):
+        async with self._http_client(self._http_timeout(provider)) as client:
+            for _ in range(max_steps):
                 payload = {
                     "model": model,
-                    "max_tokens": 4096,
+                    "max_tokens": max_tokens,
                     # Cache breakpoint after tools + fixed prefix (rules + repo map): every later loop
                     # turn and agent re-reads it at the cached rate instead of full input price.
                     "system": [{"type": "text", "text": system_prefix, "cache_control": {"type": "ephemeral"}}],
@@ -825,20 +1212,24 @@ End with one short summary line of what you changed."""
                 final_text += "".join(block.get("text", "") for block in content_blocks if block.get("type") == "text")
                 calls = [block for block in content_blocks if block.get("type") == "tool_use"]
                 if not calls:
+                    if data.get("stop_reason") == "max_tokens":
+                        final_text = f"{final_text}\n[Warning: response reached max_tokens limit]".strip()
                     return DriverResult(
                         agent_id, provider, "api_key", model, model, final_text,
                         files_modified=files_modified,
                         prompt_tokens=prompt_tokens,
                         cached_tokens=cached_tokens,
                         completion_tokens=completion_tokens,
+                        cost_usd=self._estimate_cost(model, prompt_tokens, cached_tokens, completion_tokens),
                         success=bool(final_text.strip()),
                     )
 
                 messages.append({"role": "assistant", "content": content_blocks})
+                parsed_calls = [(call.get("name", ""), call.get("input") or {}) for call in calls]
+                batch_results = await self._execute_tool_batch(workspace, parsed_calls)
                 results = []
-                for call in calls:
-                    result = await asyncio.to_thread(workspace.invoke, call.get("name", ""), call.get("input") or {})
-                    if call.get("name") in ("write_file", "edit_file") and result.get("ok"):
+                for call, (tool_name, _args), result in zip(calls, parsed_calls, batch_results, strict=True):
+                    if tool_name in ("write_file", "edit_file", "delete_file") and result.get("ok"):
                         files_modified.append(result["path"])
                     results.append(
                         {"type": "tool_result", "tool_use_id": call.get("id", ""), "content": json.dumps(result, ensure_ascii=False)}
@@ -847,11 +1238,12 @@ End with one short summary line of what you changed."""
 
         return DriverResult(
             agent_id, provider, "api_key", model, model,
-            final_text or "API tool-call limit reached before a final response.",
+            final_text or f"API tool-call limit ({max_steps}) reached before a final response.",
             files_modified=files_modified,
             prompt_tokens=prompt_tokens,
             cached_tokens=cached_tokens,
             completion_tokens=completion_tokens,
+            cost_usd=self._estimate_cost(model, prompt_tokens, cached_tokens, completion_tokens),
             success=False,
         )
 
@@ -865,10 +1257,12 @@ End with one short summary line of what you changed."""
         worktree_path: Path,
         api_key: str,
         base_url: str = "",
+        allowed_write_prefixes: list[str] | None = None,
     ) -> DriverResult:
         workspace = AgentWorkspace(
             worktree_path, agent_id, self.mcp.store,
             self.config.security.enforce_path_jail, self.config.security.redact_secrets,
+            allowed_write_prefixes=allowed_write_prefixes,
         )
 
         def gemini_schema(value: Any) -> Any:
@@ -897,8 +1291,9 @@ End with one short summary line of what you changed."""
         files_modified: list[str] = []
         final_text = ""
 
-        async with httpx.AsyncClient(timeout=self._http_timeout("gemini")) as client:
-            for _ in range(12):
+        max_steps = self._max_tool_steps(provider)
+        async with self._http_client(self._http_timeout(provider)) as client:
+            for _ in range(max_steps):
                 payload = {
                     "systemInstruction": {"parts": [{"text": system_prefix}]},
                     "tools": [{"functionDeclarations": declarations}],
@@ -926,6 +1321,7 @@ End with one short summary line of what you changed."""
                         prompt_tokens=prompt_tokens,
                         cached_tokens=cached_tokens,
                         completion_tokens=completion_tokens,
+                        cost_usd=self._estimate_cost(model, prompt_tokens, cached_tokens, completion_tokens),
                         success=False,
                     )
                 model_content = candidates[0].get("content") or {"role": "model", "parts": []}
@@ -934,30 +1330,34 @@ End with one short summary line of what you changed."""
                 final_text += "".join(part.get("text", "") for part in parts if isinstance(part, dict))
                 calls = [part["functionCall"] for part in parts if isinstance(part, dict) and "functionCall" in part]
                 if not calls:
+                    if candidates[0].get("finishReason") == "MAX_TOKENS":
+                        final_text = f"{final_text}\n[Warning: response reached max_tokens limit]".strip()
                     return DriverResult(
                         agent_id, provider, "api_key", model, model, final_text,
                         files_modified=files_modified,
                         prompt_tokens=prompt_tokens,
                         cached_tokens=cached_tokens,
                         completion_tokens=completion_tokens,
+                        cost_usd=self._estimate_cost(model, prompt_tokens, cached_tokens, completion_tokens),
                         success=bool(final_text.strip()),
                     )
 
+                parsed_calls = [(call.get("name", ""), call.get("args") or {}) for call in calls]
+                batch_results = await self._execute_tool_batch(workspace, parsed_calls)
                 responses = []
-                for call in calls:
-                    name = call.get("name", "")
-                    result = await asyncio.to_thread(workspace.invoke, name, call.get("args") or {})
-                    if name in ("write_file", "edit_file") and result.get("ok"):
+                for (name, _args), result in zip(parsed_calls, batch_results, strict=True):
+                    if name in ("write_file", "edit_file", "delete_file") and result.get("ok"):
                         files_modified.append(result["path"])
                     responses.append({"functionResponse": {"name": name, "response": result}})
                 contents.append({"role": "user", "parts": responses})
 
         return DriverResult(
             agent_id, provider, "api_key", model, model,
-            final_text or "API tool-call limit reached before a final response.",
+            final_text or f"API tool-call limit ({max_steps}) reached before a final response.",
             files_modified=files_modified,
             prompt_tokens=prompt_tokens,
             cached_tokens=cached_tokens,
             completion_tokens=completion_tokens,
+            cost_usd=self._estimate_cost(model, prompt_tokens, cached_tokens, completion_tokens),
             success=False,
         )

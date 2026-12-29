@@ -1,6 +1,6 @@
 # Serviço remoto de coordenação
 
-Este Compose sobe o serviço de coordenação e um proxy Caddy com HTTPS automático. Por padrão, persiste o SQLite em um volume Docker; também pode conectar a um PostgreSQL externo configurado por `ORCH_COORDINATION_DATABASE_URL`. O servidor HTTP fica em uma rede interna acessível apenas pelo Caddy e só as portas 80/443 do proxy são expostas. A opção `--trusted-proxy` libera o bind HTTP nessa rede; não publique a porta 8766 no host.
+Este Compose sobe um **PostgreSQL 17**, o serviço de coordenação (`orch-coordination`, com `ORCH_ENV=production`, falhando fechado contra SQLite) e um proxy **Caddy** com HTTPS automático. Também é possível apontar `ORCH_COORDINATION_DATABASE_URL` (ou `ORCH_COORDINATION_DATABASE_URL_FILE`) para um PostgreSQL gerenciado externo. O servidor HTTP e o banco ficam em uma rede interna acessível apenas pelo Caddy, e só as portas 80/443 do proxy são expostas. A opção `--trusted-proxy` libera o bind HTTP nessa rede; não publique a porta 8766 no host. O backend SQLite continua disponível apenas fora de produção (instâncias locais/dev com `orch coordination serve` sem `ORCH_ENV=production`).
 
 ## Requisitos do host
 
@@ -44,11 +44,12 @@ Os arquivos de segredo e o volume de dados são ignorados pelo Git. Não coloque
 
 ## Iniciar o endpoint HTTPS
 
-Copie `deploy/.env.example` para `deploy/.env`, edite `ORCH_COORDINATION_DOMAIN` para o domínio real e inicie os serviços:
+Copie `deploy/.env.example` para `deploy/.env`, edite `ORCH_COORDINATION_DOMAIN` para o domínio real, defina uma senha forte em `ORCH_POSTGRES_PASSWORD` (atualizando também `ORCH_COORDINATION_DATABASE_URL`, ou aponte para um PostgreSQL externo) e inicie os serviços:
 
 ```bash
 cp deploy/.env.example deploy/.env
-# Edite deploy/.env e defina o domínio DNS público.
+chmod 600 deploy/.env
+# Edite deploy/.env: defina o domínio DNS público e a senha do PostgreSQL.
 docker compose --env-file deploy/.env -f deploy/coordination-compose.yml up -d --build
 docker compose --env-file deploy/.env -f deploy/coordination-compose.yml ps
 ```

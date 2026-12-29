@@ -3,14 +3,69 @@ from __future__ import annotations
 import asyncio
 from contextlib import contextmanager
 import json
+import os
+import queue
 import sqlite3
-import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from orch.security import SecretRedactor
+
+
+def is_production_mode(deployment_mode: str | None = None) -> bool:
+    """True when running in production (deployment.mode server/cloud or ORCH_ENV=production)."""
+    env = os.getenv("ORCH_ENV", "").strip().lower()
+    if env in {"prod", "production"}:
+        return True
+    return deployment_mode in {"server", "cloud"}
+
+
+def resolve_postgres_url(*env_vars: str) -> str | None:
+    """Resolve a PostgreSQL connection URL from the first configured env var or *_FILE secret."""
+    for env_var in env_vars:
+        if not env_var:
+            continue
+        direct = os.getenv(env_var, "").strip()
+        file_var = f"{env_var}_FILE"
+        file_path = os.getenv(file_var, "").strip()
+        if direct and file_path:
+            raise ValueError(f"Set only one of {env_var} or {file_var}")
+        url = ""
+        if file_path:
+            try:
+                url = Path(file_path).expanduser().read_text(encoding="utf-8").strip()
+            except OSError as exc:
+                raise ValueError(f"cannot read database URL file '{file_path}': {exc}") from exc
+        elif direct:
+            url = direct
+        if url:
+            if not url.startswith(("postgres://", "postgresql://")):
+                raise ValueError(f"{env_var} must use postgres:// or postgresql://")
+            return url
+    return None
+
+
+def create_store(
+    repo_root: Path,
+    *,
+    db_path: str = ".orch/state.db",
+    deployment_mode: str = "local",
+    database_url_env: str = "ORCH_DATABASE_URL",
+    redactor: SecretRedactor | None = None,
+) -> BlackboardStore:
+    """Build the appropriate state store: PostgreSQL when configured or required in production, SQLite locally."""
+    url = resolve_postgres_url(database_url_env)
+    if url:
+        return PostgresBlackboardStore(url, redactor=redactor)
+    if is_production_mode(deployment_mode):
+        raise RuntimeError(
+            f"SQLite is disabled in production mode (deployment.mode={deployment_mode!r}, "
+            f"ORCH_ENV={os.getenv('ORCH_ENV', '')!r}). Configure PostgreSQL via {database_url_env} "
+            f"(or {database_url_env}_FILE) and install the postgres extra: pip install 'orch-ai[postgres]'."
+        )
+    return BlackboardStore(repo_root / db_path, redactor=redactor)
 
 
 @dataclass
@@ -34,6 +89,7 @@ class HistoryRecord:
     latency_ms: int = 0
     status: str = "completed"
     parent_event_id: int | None = None
+    namespace: str | None = None
 
 
 class SharedStateConflict(RuntimeError):
@@ -63,17 +119,13 @@ class BlackboardStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.redactor = redactor or SecretRedactor()
         self._subscribers: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]] = []
-        self._local = threading.local()
+        self._pool: queue.LifoQueue[sqlite3.Connection] = queue.LifoQueue(maxsize=32)
+        self._closed = False
         self._max_pages: int | None = None
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
-        # One connection per thread, configured once: opening a connection and re-running the
-        # PRAGMAs (including the WAL switch) on every call dominated small lease/event operations.
-        conn = getattr(self._local, "conn", None)
-        if conn is not None:
-            return conn
-        conn = sqlite3.connect(self.db_path, timeout=10.0, isolation_level=None)
+    def _new_connection(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=10.0, isolation_level=None, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA busy_timeout=5000;")
@@ -82,8 +134,51 @@ class BlackboardStore:
                 page_size = int(conn.execute("PRAGMA page_size").fetchone()[0])
                 self._max_pages = max(1, self.max_database_bytes // page_size)
             conn.execute(f"PRAGMA max_page_count={self._max_pages}")
-        self._local.conn = conn
         return conn
+
+    @contextmanager
+    def _connect(self):
+        # Bounded LIFO connection pool: avoids per-call open/PRAGMA overhead without leaking
+        # thread-local connections when short-lived worker threads exit.
+        try:
+            conn = self._pool.get_nowait()
+        except queue.Empty:
+            conn = self._new_connection()
+        try:
+            yield conn
+        except BaseException:
+            if conn.in_transaction:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+            raise
+        finally:
+            if self._closed:
+                conn.close()
+            else:
+                if conn.in_transaction:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+                try:
+                    self._pool.put_nowait(conn)
+                except queue.Full:
+                    conn.close()
+
+    def close(self) -> None:
+        """Close all pooled SQLite connections."""
+        self._closed = True
+        while True:
+            try:
+                conn = self._pool.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
@@ -113,6 +208,7 @@ class BlackboardStore:
                 CREATE TABLE IF NOT EXISTS model_history (
                     event_id INTEGER PRIMARY KEY AUTOINCREMENT,
                     ts REAL NOT NULL,
+                    coordination_namespace TEXT,
                     session_id TEXT NOT NULL,
                     task_id TEXT NOT NULL,
                     parent_event_id INTEGER,
@@ -176,6 +272,12 @@ class BlackboardStore:
                 conn.execute("ALTER TABLE blackboard_events ADD COLUMN coordination_namespace TEXT")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_bb_namespace_id ON blackboard_events(coordination_namespace, id)"
+            )
+            hist_columns = {row["name"] for row in conn.execute("PRAGMA table_info(model_history)")}
+            if "coordination_namespace" not in hist_columns:
+                conn.execute("ALTER TABLE model_history ADD COLUMN coordination_namespace TEXT")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_hist_namespace_id ON model_history(coordination_namespace, event_id)"
             )
             legacy_rows = conn.execute(
                 "SELECT id, agent_id FROM blackboard_events WHERE coordination_namespace IS NULL AND instr(agent_id, '|') > 0"
@@ -392,14 +494,15 @@ class BlackboardStore:
             cur = conn.execute(
                 """
                 INSERT INTO model_history (
-                    ts, session_id, task_id, parent_event_id, agent_id, role,
+                    ts, coordination_namespace, session_id, task_id, parent_event_id, agent_id, role,
                     provider, auth_mode, requested_model, routed_model, action_type,
                     summary, files_touched_json, diff_stat, prompt_tokens,
                     cached_tokens, completion_tokens, cost_usd, latency_ms, status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     now,
+                    rec.namespace,
                     rec.session_id,
                     rec.task_id,
                     rec.parent_event_id,
@@ -437,10 +540,16 @@ class BlackboardStore:
         )
         return hist_id
 
-    def prune_history(self, retention_days: int) -> int:
+    def prune_history(self, retention_days: int, *, namespace: str | None = None) -> int:
         cutoff = time.time() - retention_days * 86400
         with self._connect() as conn:
-            cur = conn.execute("DELETE FROM model_history WHERE ts < ?", (cutoff,))
+            if namespace:
+                cur = conn.execute(
+                    "DELETE FROM model_history WHERE ts < ? AND coordination_namespace = ?",
+                    (cutoff, namespace),
+                )
+            else:
+                cur = conn.execute("DELETE FROM model_history WHERE ts < ?", (cutoff,))
             return cur.rowcount
 
     def prune_coordination_data(self, retention_days: int) -> dict[str, int]:
@@ -609,17 +718,57 @@ class BlackboardStore:
             ).fetchone()
         return bytes(row["content"]) if row else None
 
-    def query_history(self, limit: int = 100) -> list[dict[str, Any]]:
+    def query_history(
+        self,
+        limit: int = 100,
+        *,
+        namespace: str | None = None,
+        agent_id: str | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+        session_id: str | None = None,
+        status: str | None = None,
+        file_path: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if namespace:
+            clauses.append("coordination_namespace = ?")
+            params.append(namespace)
+        if agent_id:
+            clauses.append("agent_id = ?")
+            params.append(agent_id)
+        if provider:
+            clauses.append("provider = ?")
+            params.append(provider)
+        if model:
+            clauses.append("(routed_model = ? OR requested_model = ?)")
+            params.extend([model, model])
+        if session_id:
+            clauses.append("session_id = ?")
+            params.append(session_id)
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql_limit = max(limit * 20, 5000) if file_path else limit
+        params.append(sql_limit)
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM model_history ORDER BY event_id DESC LIMIT ?",
-                (limit,),
+                f"SELECT * FROM model_history{where} ORDER BY event_id DESC LIMIT ?",
+                tuple(params),
             ).fetchall()
         results = []
+        needle = file_path.strip() if file_path else ""
         for r in rows:
             item = dict(r)
-            item["files_touched"] = json.loads(item.pop("files_touched_json"))
+            files_touched = json.loads(item.pop("files_touched_json"))
+            if needle and not any(needle == touched or needle in touched for touched in files_touched):
+                continue
+            item["files_touched"] = files_touched
             results.append(item)
+            if len(results) >= limit:
+                break
         return results
 
 
@@ -634,7 +783,7 @@ class _HybridRow(dict[str, Any]):
 
 def _hybrid_row_factory(cursor: Any):
     columns = tuple(column.name for column in cursor.description) if cursor.description else ()
-    return lambda values: _HybridRow(zip(columns, values))
+    return lambda values: _HybridRow(zip(columns, values, strict=True))
 
 
 class _PostgresCursor:
@@ -755,7 +904,8 @@ class PostgresBlackboardStore(BlackboardStore):
                 lease_expires_at DOUBLE PRECISION NOT NULL
             );
             CREATE TABLE IF NOT EXISTS model_history (
-                event_id BIGSERIAL PRIMARY KEY, ts DOUBLE PRECISION NOT NULL, session_id TEXT NOT NULL,
+                event_id BIGSERIAL PRIMARY KEY, ts DOUBLE PRECISION NOT NULL,
+                coordination_namespace TEXT, session_id TEXT NOT NULL,
                 task_id TEXT NOT NULL, parent_event_id BIGINT, agent_id TEXT NOT NULL, role TEXT NOT NULL,
                 provider TEXT NOT NULL, auth_mode TEXT NOT NULL, requested_model TEXT NOT NULL,
                 routed_model TEXT NOT NULL, action_type TEXT NOT NULL, summary TEXT NOT NULL,
@@ -797,6 +947,15 @@ class PostgresBlackboardStore(BlackboardStore):
                 ).fetchall()
                 if "coordination_namespace" not in {row["column_name"] for row in columns}:
                     conn.execute("ALTER TABLE blackboard_events ADD COLUMN coordination_namespace TEXT")
+                hist_columns = conn.execute(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema=current_schema() AND table_name='model_history'"
+                ).fetchall()
+                if "coordination_namespace" not in {row["column_name"] for row in hist_columns}:
+                    conn.execute("ALTER TABLE model_history ADD COLUMN coordination_namespace TEXT")
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_hist_namespace_id ON model_history(coordination_namespace, event_id)"
+                )
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_bb_namespace_id ON blackboard_events(coordination_namespace, id)"
                 )

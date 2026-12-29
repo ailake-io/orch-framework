@@ -25,7 +25,14 @@ from urllib.parse import urlsplit
 import httpx
 
 from orch.security import sanitized_process_environment
-from orch.storage import BlackboardStore, CoordinationQuotaExceeded, PostgresBlackboardStore, SharedStateConflict
+from orch.storage import (
+    BlackboardStore,
+    CoordinationQuotaExceeded,
+    PostgresBlackboardStore,
+    SharedStateConflict,
+    is_production_mode,
+    resolve_postgres_url,
+)
 
 MAX_BLACKBOARD_PAGE_SIZE = 500
 MAX_BLACKBOARD_READ_EVENTS = 10000
@@ -61,19 +68,15 @@ def repository_namespace(repo_root: Path) -> str:
 
 
 def coordination_store() -> BlackboardStore | PostgresBlackboardStore:
-    database_url = os.getenv("ORCH_COORDINATION_DATABASE_URL", "").strip()
-    database_url_file = os.getenv("ORCH_COORDINATION_DATABASE_URL_FILE", "").strip()
-    if database_url and database_url_file:
-        raise ValueError("Set only one of ORCH_COORDINATION_DATABASE_URL or ORCH_COORDINATION_DATABASE_URL_FILE")
-    if database_url_file:
-        try:
-            database_url = Path(database_url_file).expanduser().read_text(encoding="utf-8").strip()
-        except OSError as exc:
-            raise ValueError(f"cannot read database URL file '{database_url_file}': {exc}") from exc
+    database_url = resolve_postgres_url("ORCH_COORDINATION_DATABASE_URL", "ORCH_DATABASE_URL")
     if database_url:
-        if not database_url.startswith(("postgres://", "postgresql://")):
-            raise ValueError("ORCH_COORDINATION_DATABASE_URL must use postgres:// or postgresql://")
         return PostgresBlackboardStore(database_url)
+    if is_production_mode():
+        raise RuntimeError(
+            "SQLite is disabled in production mode (ORCH_ENV=production). "
+            "Set ORCH_COORDINATION_DATABASE_URL (or ORCH_COORDINATION_DATABASE_URL_FILE / ORCH_DATABASE_URL) "
+            "to a PostgreSQL connection string and install 'orch-ai[postgres]'."
+        )
     configured = os.getenv("ORCH_COORDINATION_DB")
     if configured:
         path = Path(configured).expanduser()
@@ -163,11 +166,22 @@ class RemoteLeaseCoordinator:
     def close(self) -> None:
         self._client.close()
 
-    async def get_workspace_state(self, namespace: str, run_id: str) -> tuple[int, dict[str, Any]] | None:
-        return await asyncio.to_thread(self.get_workspace_state_sync, namespace, run_id)
+    async def get_workspace_state(
+        self, namespace: str, run_id: str, *, known_revision: int | None = None
+    ) -> tuple[int, dict[str, Any] | None] | None:
+        return await asyncio.to_thread(
+            self.get_workspace_state_sync, namespace, run_id, known_revision=known_revision
+        )
 
-    def get_workspace_state_sync(self, namespace: str, run_id: str) -> tuple[int, dict[str, Any]] | None:
-        result = self._request_sync("/v1/workspaces/get", namespace=namespace, run_id=run_id)
+    def get_workspace_state_sync(
+        self, namespace: str, run_id: str, *, known_revision: int | None = None
+    ) -> tuple[int, dict[str, Any] | None] | None:
+        request: dict[str, Any] = {"namespace": namespace, "run_id": run_id}
+        if known_revision is not None:
+            request["known_revision"] = known_revision
+        result = self._request_sync("/v1/workspaces/get", **request)
+        if result.get("unchanged"):
+            return (int(result["revision"]), None)
         return (int(result["revision"]), result["state"]) if result.get("state") is not None else None
 
     async def put_workspace_state(
@@ -358,11 +372,18 @@ def serve_coordination(
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
+        def _client_ip(self) -> str:
+            return _extract_client_ip(
+                self.client_address[0],
+                self.headers.get("X-Forwarded-For", ""),
+                trusted_proxy=trusted_proxy,
+            )
+
         def do_GET(self) -> None:
             self._request_started = time.monotonic()
             if self.path == "/readyz":
                 # readyz touches the database; throttle it like other unauthenticated traffic.
-                allowed, retry_after = allow_request(f"probe:{self.client_address[0]}", rate_per_minute)
+                allowed, retry_after = allow_request(f"probe:{self._client_ip()}", rate_per_minute)
                 if not allowed:
                     self._respond(429, {"error": "request rate limit exceeded"}, {"Retry-After": str(retry_after)})
                     return
@@ -390,7 +411,7 @@ def serve_coordination(
         def do_POST(self) -> None:
             self._request_started = time.monotonic()
             principal = _authenticate(self.headers.get("Authorization", ""), token, clients)
-            rate_key = principal["id"] if principal else f"unauthenticated:{self.client_address[0]}"
+            rate_key = principal["id"] if principal else f"unauthenticated:{self._client_ip()}"
             try:
                 allowed, retry_after = allow_request(rate_key, rate_per_minute)
             except sqlite3.OperationalError as exc:
@@ -425,8 +446,17 @@ def serve_coordination(
                     _authorize(principal, "workspace", namespace)
                     run_id = _valid_run_id(payload.get("run_id"))
                     if self.path == "/v1/workspaces/get":
+                        known_revision = payload.get("known_revision")
+                        if known_revision is not None and (
+                            isinstance(known_revision, bool) or not isinstance(known_revision, int) or known_revision < 0
+                        ):
+                            raise ValueError("known_revision must be null or a non-negative integer")
                         stored = store.get_shared_workspace_state(namespace, run_id)
+                        if stored and known_revision is not None and stored[0] == known_revision:
+                            self._respond(200, {"revision": stored[0], "unchanged": True, "state": None})
+                            return
                         self._respond(200, {"revision": stored[0] if stored else None,
+                                            "unchanged": False,
                                             "state": stored[1] if stored else None})
                         return
                     if self.path == "/v1/workspaces/put":
@@ -613,8 +643,7 @@ def serve_coordination(
         stop_maintenance.set()
         maintenance_thread.join(timeout=2)
         server.server_close()
-        if isinstance(store, PostgresBlackboardStore):
-            store.close()
+        store.close()
 
 
 class _MemoryRateLimiter:
@@ -733,7 +762,10 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
 
     def finish_request(self, request: Any, client_address: Any) -> None:
         if isinstance(request, ssl.SSLSocket):
-            request.do_handshake()
+            try:
+                request.do_handshake()
+            except (ssl.SSLError, OSError):
+                return
         super().finish_request(request, client_address)
 
     def process_request_thread(self, request: Any, client_address: Any) -> None:
@@ -743,6 +775,21 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
             with self._active_lock:
                 self.active_requests -= 1
             self._request_slots.release()
+
+
+def _extract_client_ip(peer_ip: str, x_forwarded_for: str, *, trusted_proxy: bool) -> str:
+    """Resolve client IP for rate limiting; honor X-Forwarded-For only behind a trusted reverse proxy."""
+    if trusted_proxy and x_forwarded_for:
+        # Use the rightmost valid entry added by the trusted proxy so callers cannot spoof earlier hops.
+        for candidate in reversed(x_forwarded_for.split(",")):
+            cleaned = candidate.strip()
+            if not cleaned:
+                continue
+            try:
+                return str(ipaddress.ip_address(cleaned))
+            except ValueError:
+                continue
+    return peer_ip
 
 
 def _positive_env_int(name: str, default: int, minimum: int, maximum: int) -> int:

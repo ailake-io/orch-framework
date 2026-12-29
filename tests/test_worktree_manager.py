@@ -258,3 +258,103 @@ def test_normalize_whitespace_fixes_text_and_skips_binary(tmp_path):
     binary = tmp_path / "b.bin"
     binary.write_bytes(b"\0 \n\n")
     assert not _normalize_whitespace(binary)
+
+
+def test_merge_gate_container_timeout_removes_orphan_container(monkeypatch, tmp_path: Path) -> None:
+    import orch.worktree_manager as wt_module
+
+    invocations: list[tuple[str, ...]] = []
+
+    class HangingProc:
+        def __init__(self, should_hang: bool) -> None:
+            self.should_hang = should_hang
+            self.returncode = 0
+            self.killed = False
+
+        async def communicate(self):
+            if self.should_hang and not self.killed:
+                await asyncio.sleep(10)
+            return b"", b""
+
+        def kill(self) -> None:
+            self.killed = True
+
+    async def fake_exec(*args, **kwargs):
+        invocations.append(args)
+        return HangingProc(should_hang=(args[:2] == ("docker", "run")))
+
+    monkeypatch.setattr(wt_module.asyncio, "create_subprocess_exec", fake_exec)
+    manager = WorktreeManager(
+        tmp_path,
+        merge_gate=MergeGateConfig(
+            commands=[["pytest", "-q"]],
+            timeout_seconds=1,
+            container_image="python:3.12-slim",
+        ),
+    )
+
+    async def fast_wait_for(coro, timeout):
+        if timeout == 1:
+            coro.close()
+            raise TimeoutError
+        return await coro
+
+    monkeypatch.setattr(wt_module.asyncio, "wait_for", fast_wait_for)
+    passed, detail = asyncio.run(manager._run_gate_commands(tmp_path, str(tmp_path), []))
+
+    assert not passed and "timed out" in detail
+    assert len(invocations) == 2
+    run_cmd, rm_cmd = invocations
+    assert run_cmd[:4] == ("docker", "run", "--rm", "--name")
+    container_name = run_cmd[4]
+    assert container_name.startswith("orch-gate-")
+    assert rm_cmd == ("docker", "rm", "-f", container_name)
+
+
+def test_provision_slot_places_mcp_token_in_headers_and_cleans_up(tmp_path: Path) -> None:
+    import json
+    import stat
+
+    repo = tmp_path / "repo"
+    make_repo(repo)
+    manager = WorktreeManager(repo)
+    token = "secret-mcp-token-value-123456"
+    slot = asyncio.run(
+        manager.provision_slot(
+            agent_id="worker-a",
+            provider="openrouter",
+            requested_model="model-a",
+            routed_model="model-a",
+            task_id="task-a",
+            mcp_url="http://127.0.0.1:8765/mcp",
+            mcp_token=token,
+        )
+    )
+
+    claude_cfg = json.loads((slot.path / ".mcp.json").read_text(encoding="utf-8"))
+    gemini_cfg = json.loads((slot.path / ".gemini" / "settings.json").read_text(encoding="utf-8"))
+    codex_cfg = (slot.path / ".codex" / "config.toml").read_text(encoding="utf-8")
+
+    assert claude_cfg["mcpServers"]["blackboard"] == {
+        "type": "http",
+        "url": "http://127.0.0.1:8765/mcp",
+        "headers": {"Authorization": f"Bearer {token}"},
+    }
+    assert gemini_cfg["mcpServers"]["blackboard"] == {
+        "httpUrl": "http://127.0.0.1:8765/mcp",
+        "headers": {"Authorization": f"Bearer {token}"},
+    }
+    assert (
+        f'[mcp_servers.blackboard]\nurl = "http://127.0.0.1:8765/mcp"\n'
+        f'http_headers = {{ Authorization = "Bearer {token}" }}\n'
+    ) == codex_cfg
+    assert token not in claude_cfg["mcpServers"]["blackboard"]["url"]
+    assert stat.S_IMODE((slot.path / ".mcp.json").stat().st_mode) == 0o600
+
+    (slot.path / "src" / "module.py").write_text("VALUE = 2\n", encoding="utf-8")
+    asyncio.run(manager.commit_agent_changes(slot, "agent change", "openrouter", "model-a", "model-a", "task-a"))
+    git(repo, "merge", "--no-ff", "ai/worker-a", "-m", "merge worker")
+
+    removed = asyncio.run(manager.cleanup_worktrees(apply=True))
+    assert removed == ["REMOVED worker-a: worktree and merged branch"]
+    assert not slot.path.exists()

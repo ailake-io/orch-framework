@@ -356,16 +356,20 @@ def test_independent_workspace_tasks_run_in_parallel(monkeypatch, tmp_path: Path
     manifest_path.write_text(yaml.safe_dump(manifest_data), encoding="utf-8")
     active = 0
     maximum = 0
+    engine_creations = 0
+    engine_stops = 0
 
     class FakeEngine:
         def __init__(self, repo_root, config):
-            pass
+            nonlocal engine_creations
+            engine_creations += 1
 
         def start_services(self):
             return None
 
         def stop_services(self):
-            return None
+            nonlocal engine_stops
+            engine_stops += 1
 
         async def dispatch_workspace_task(self, **kwargs):
             nonlocal active, maximum
@@ -380,6 +384,7 @@ def test_independent_workspace_tasks_run_in_parallel(monkeypatch, tmp_path: Path
 
     assert state["status"] == "ready_for_review"
     assert maximum == 2
+    assert engine_creations == 1 and engine_stops == 1
 
 
 def test_workspace_merge_requires_prerequisites_and_merges_in_order(monkeypatch, tmp_path: Path) -> None:
@@ -571,3 +576,138 @@ def test_workspace_run_rejects_manifest_changes(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="does not match"):
         load_run_state(manifest_path, runner.run_id)
+
+
+def test_monorepo_packages_with_fan_in_and_hybrid_multi_repo(monkeypatch, tmp_path: Path) -> None:
+    from orch.config import MergeGateConfig
+    from orch.worktree_manager import WorktreeManager
+
+    monorepo = tmp_path / "monorepo"
+    make_repo(monorepo)
+    (monorepo / ".gitignore").write_text(".orch/\n", encoding="utf-8")
+    for subdir in ("packages/shared", "apps/api", "apps/web"):
+        (monorepo / subdir).mkdir(parents=True)
+        (monorepo / subdir / "README.md").write_text(f"{subdir}\n", encoding="utf-8")
+    git(monorepo, "add", ".")
+    git(monorepo, "commit", "-m", "monorepo packages")
+
+    mobile = tmp_path / "mobile"
+    make_repo(mobile)
+    (mobile / ".gitignore").write_text(".orch/\n", encoding="utf-8")
+    git(mobile, "add", ".gitignore")
+    git(mobile, "commit", "-m", "ignore .orch")
+
+    manifest_path = tmp_path / "orch-workspace.yaml"
+    manifest_path.write_text(
+        yaml.safe_dump(
+            {
+                "max_parallel": 4,
+                "repositories": {
+                    "shared": {"path": "monorepo", "subdir": "packages/shared"},
+                    "api": {"path": "monorepo/apps/api"},
+                    "web": {"path": "monorepo/apps/web"},
+                    "mobile": {"path": "mobile"},
+                },
+                "tasks": [
+                    {"id": "types", "repository": "shared", "role": "backend", "prompt": "define types"},
+                    {"id": "api-impl", "repository": "api", "role": "backend", "prompt": "build api", "depends_on": ["types"]},
+                    {"id": "web-impl", "repository": "web", "role": "backend", "prompt": "build web", "depends_on": ["types"]},
+                    {
+                        "id": "e2e",
+                        "repository": "web",
+                        "role": "backend",
+                        "prompt": "run e2e across api and web",
+                        "depends_on": ["api-impl", "web-impl"],
+                    },
+                    {"id": "mobile-sync", "repository": "mobile", "role": "backend", "prompt": "update mobile app"},
+                ],
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    seen_scopes: dict[str, list[str]] = {}
+    seen_merges: dict[str, list[str]] = {}
+    e2e_saw_both = False
+
+    class RealWorktreeFakeDriverEngine:
+        def __init__(self, repo_root: Path, config):
+            self.repo_root = repo_root
+            self.manager = WorktreeManager(
+                repo_root,
+                merge_gate=MergeGateConfig(commands=[["python", "-c", "pass"]]),
+            )
+
+        def start_services(self):
+            return None
+
+        def stop_services(self):
+            return None
+
+        async def dispatch_workspace_task(
+            self,
+            *,
+            task_id: str,
+            agent_id: str,
+            role: str,
+            objective: str,
+            shared_context: str = "",
+            base_branch: str | None = None,
+            resume_worktree: bool = False,
+            merge_branches: list[str] | None = None,
+            scope: list[str] | None = None,
+        ):
+            nonlocal e2e_saw_both
+            short = task_id.split("-", 2)[-1]
+            seen_scopes[short] = list(scope or [])
+            seen_merges[short] = list(merge_branches or [])
+            slot = await self.manager.provision_slot(
+                agent_id=agent_id,
+                provider="openrouter",
+                requested_model="m",
+                routed_model="m",
+                task_id=task_id,
+                mcp_url="http://127.0.0.1:8765/mcp",
+                base_branch=base_branch,
+                merge_branches=merge_branches,
+            )
+            if short == "types":
+                (slot.path / "packages" / "shared" / "schema.py").write_text("SCHEMA = 1\n", encoding="utf-8")
+            elif short == "api-impl":
+                assert (slot.path / "packages" / "shared" / "schema.py").exists()
+                (slot.path / "apps" / "api" / "endpoint.py").write_text("API = 1\n", encoding="utf-8")
+            elif short == "web-impl":
+                assert (slot.path / "packages" / "shared" / "schema.py").exists()
+                (slot.path / "apps" / "web" / "page.tsx").write_text("export const WEB = 1;\n", encoding="utf-8")
+            elif short == "e2e":
+                e2e_saw_both = (
+                    (slot.path / "apps" / "api" / "endpoint.py").exists()
+                    and (slot.path / "apps" / "web" / "page.tsx").exists()
+                )
+                (slot.path / "apps" / "web" / "e2e.spec.ts").write_text("export const OK = true;\n", encoding="utf-8")
+            elif short == "mobile-sync":
+                (slot.path / "mobile.txt").write_text("synced\n", encoding="utf-8")
+            await self.manager.commit_agent_changes(slot, f"feat: {short}", "openrouter", "m", "m", task_id)
+            return SimpleNamespace(status="MERGE_READY", last_summary=f"done {short}", last_error="")
+
+    monkeypatch.setattr("orch.workspace.OrchestratorEngine", RealWorktreeFakeDriverEngine)
+    runner = WorkspaceRunner(manifest_path)
+    state = asyncio.run(runner.run())
+
+    assert state["status"] == "ready_for_review"
+    assert seen_scopes["types"] == ["packages/shared"]
+    assert seen_scopes["api-impl"] == ["apps/api"]
+    assert seen_scopes["web-impl"] == ["apps/web"]
+    assert seen_scopes["mobile-sync"] == []
+    assert len(seen_merges["e2e"]) == 1
+    assert e2e_saw_both is True
+
+    # Merging monorepo fan-in tasks + external repo succeeds cleanly in topological order.
+    messages = merge_workspace_tasks(manifest_path, runner.run_id, ["types", "api-impl", "web-impl", "e2e", "mobile-sync"])
+    assert all(msg.startswith("MERGED") for msg in messages)
+    assert (monorepo / "packages" / "shared" / "schema.py").exists()
+    assert (monorepo / "apps" / "api" / "endpoint.py").exists()
+    assert (monorepo / "apps" / "web" / "page.tsx").exists()
+    assert (monorepo / "apps" / "web" / "e2e.spec.ts").exists()
+    assert (mobile / "mobile.txt").exists()

@@ -22,6 +22,7 @@ class DeploymentConfig(BaseModel):
     mcp_host: str = "127.0.0.1"
     mcp_port: int = 8765
     db_path: str = ".orch/state.db"
+    database_url_env: str = "ORCH_DATABASE_URL"
 
 
 class ProviderConfig(BaseModel):
@@ -44,6 +45,9 @@ class ProviderConfig(BaseModel):
     tools: bool = True
     routing: str = "throughput"
     timeout_seconds: float = Field(default=120.0, gt=0)  # per HTTP request; raise for slow local models
+    cli_timeout_seconds: float = Field(default=900.0, gt=0)  # per CLI subprocess invocation
+    max_tool_steps: int = Field(default=32, ge=1, le=200)  # API tool-calling loop iterations
+    max_tokens: int = Field(default=8192, ge=256, le=131072)  # max output tokens for direct API calls
     models: dict[str, str] = Field(default_factory=dict)
     fallback_chain: list[str] = Field(default_factory=list)
 
@@ -53,6 +57,7 @@ class RoleTarget(BaseModel):
     tier: str = "balanced"
     model_override: str | None = None
     escalate_to: RoleTarget | None = None
+    scope: list[str] = Field(default_factory=list)  # optional relative paths allowed for writes (monorepo support)
 
 
 class RoutingPolicy(BaseModel):
@@ -68,6 +73,8 @@ class RoutingPolicy(BaseModel):
     max_agent_retries: int = Field(default=1, ge=0)  # recovery runs for a failed agent before the pipeline stops
     planner: bool = True  # triage_router writes each agent's task and the acceptance criteria QA checks
     max_review_rounds: int = Field(default=1, ge=0)  # QA rejection -> developer fixes -> QA re-checks
+    max_cost_usd: float | None = Field(default=None, gt=0)  # optional per-session spend cap
+    model_pricing: dict[str, dict[str, float]] = Field(default_factory=dict)  # optional USD/1M token overrides
 
 
 class SecurityConfig(BaseModel):
@@ -191,6 +198,9 @@ def _config_digest(path: Path) -> str:
 def sensitive_config_keys(raw: dict[str, Any]) -> list[str]:
     """Settings in a repository config that execute commands or relax the sandbox."""
     found = [key for key in ("merge_gate", "security") if raw.get(key)]
+    deployment = raw.get("deployment") or {}
+    if isinstance(deployment, dict) and deployment.get("database_url_env"):
+        found.append("deployment.database_url_env")
     providers = raw.get("providers") or {}
     if isinstance(providers, dict):
         found += [

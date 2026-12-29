@@ -275,3 +275,46 @@ def test_qa_rejection_that_persists_fails_the_run(tmp_path: Path) -> None:
     engine.wt_manager = Manager()
     failures = asyncio.run(engine.dispatch_prompt("add multiply"))
     assert failures and "still wrong" in failures[0] and engine.final_branch == "ai/backend"
+
+
+def test_shared_prefix_is_identical_across_agents_and_planner_cost_triggers_budget(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    roles = {r: {"provider": "openrouter", "tier": "fast"} for r in ("architect_and_backend", "qa_and_tests")}
+    engine = OrchestratorEngine(tmp_path, OrchConfig(
+        providers={"openrouter": {"auth": "api_key"}},
+        routing_policy={
+            "roles": roles,
+            "triage_router": {"provider": "openrouter", "tier": "fast"},
+            "max_cost_usd": 0.05,
+        },
+    ))
+    backend, qa = engine.agents["backend"], engine.agents["qa"]
+    assert engine._build_fixed_prefix(backend, "map") == engine._build_fixed_prefix(qa, "map")
+
+    called: list[str] = []
+
+    class Driver:
+        async def execute(self, *, agent_id, provider, model, allow_tools=True, **_):
+            called.append(f"{agent_id}:{allow_tools}")
+            if agent_id == "planner":
+                return DriverResult(
+                    agent_id, provider, "api_key", model, model,
+                    '{"agents": ["backend", "qa"]} extra note {not json}',
+                    prompt_tokens=100, completion_tokens=50, cost_usd=0.06,
+                )
+            return DriverResult(agent_id, provider, "api_key", model, model, "done")
+
+    engine.driver = Driver()
+    failures = asyncio.run(engine.dispatch_prompt("add multiply"))
+    assert called == ["planner:False"]
+    assert failures and "budget exceeded" in failures[0].lower()
+    history = engine.store.query_history(limit=10)
+    assert any(item["action_type"] == "planning" and item["agent_id"] == "planner" for item in history)
+    engine.stop_services()
+
+
+def test_extract_first_json_object_handles_trailing_braces() -> None:
+    from orch.router import _extract_first_json_object
+
+    text = 'Here is the plan:\n{"agents": ["backend"], "tasks": {"backend": "do x"}}\nNote: keep {format} clean.'
+    assert _extract_first_json_object(text) == {"agents": ["backend"], "tasks": {"backend": "do x"}}

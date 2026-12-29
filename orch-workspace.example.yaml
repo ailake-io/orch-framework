@@ -7,11 +7,19 @@ repositories:
     path: ../backend
   frontend:
     path: ../frontend
+  # Exemplo de monorepo (vários pacotes no mesmo repositório Git, com escrita isolada por subdir/scope):
+  # shared_lib:
+  #   path: ../monorepo
+  #   subdir: packages/shared
+  # api_pkg:
+  #   path: ../monorepo
+  #   subdir: services/api
 
 tasks:
   - id: backend-contract
     repository: backend
     role: architect_and_backend
+    # scope: [src/orders, openapi.yaml]  # opcional: restringe escrita em monorepos (leitura segue liberada no repo)
     prompt: >-
       Implemente o endpoint de pedidos e atualize o contrato OpenAPI.
       Mantenha a compatibilidade com os endpoints existentes.
