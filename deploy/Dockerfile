@@ -12,6 +12,7 @@ COPY pyproject.toml README.md agents.yaml ./
 COPY orch ./orch
 COPY tests ./tests
 COPY tools ./tools
+COPY deploy/k8s ./deploy/k8s
 RUN pip install --no-cache-dir -e ".[dev,postgres]" && chown -R orch:orch /workspace
 USER orch
 ENTRYPOINT ["orch"]
