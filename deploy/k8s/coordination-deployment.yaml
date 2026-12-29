@@ -1,0 +1,151 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orch-coordination
+  namespace: orch
+  labels:
+    app: orch-coordination
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: orch-coordination
+  template:
+    metadata:
+      labels:
+        app: orch-coordination
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: coordination
+          image: ghcr.io/ailake-io/orch-ai:0.4.0
+          args:
+            - coordination
+            - serve
+            - --host
+            - "0.0.0.0"
+            - --port
+            - "8766"
+            - --certfile
+            - /run/secrets/tls/tls.crt
+            - --keyfile
+            - /run/secrets/tls/tls.key
+            - --ca-file
+            - /run/secrets/mtls/ca.crt
+          ports:
+            - name: https
+              containerPort: 8766
+          env:
+            - name: ORCH_ENV
+              value: production
+            - name: ORCH_COORDINATION_TOKEN_FILE
+              value: /run/secrets/auth/admin-token
+            - name: ORCH_COORDINATION_CLIENTS_FILE
+              value: /run/secrets/auth/clients.json
+            - name: ORCH_COORDINATION_JWT_SECRET_FILE
+              value: /run/secrets/auth/jwt-secret
+            - name: ORCH_COORDINATION_DATABASE_URL_FILE
+              value: /run/secrets/db/database-url
+            - name: ORCH_COORDINATION_DATABASE_POOL_SIZE
+              value: "32"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1Gi"
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: https
+              scheme: HTTPS
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: https
+              scheme: HTTPS
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: auth-secrets
+              mountPath: /run/secrets/auth
+              readOnly: true
+            - name: db-secrets
+              mountPath: /run/secrets/db
+              readOnly: true
+            - name: tls-certs
+              mountPath: /run/secrets/tls
+              readOnly: true
+            - name: mtls-ca
+              mountPath: /run/secrets/mtls
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: auth-secrets
+          secret:
+            secretName: orch-coordination-auth
+            defaultMode: 0400
+        - name: db-secrets
+          secret:
+            secretName: orch-coordination-db
+            defaultMode: 0400
+        - name: tls-certs
+          secret:
+            secretName: orch-coordination-tls
+            defaultMode: 0400
+        - name: mtls-ca
+          secret:
+            secretName: orch-coordination-ca
+            defaultMode: 0400
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: orch-coordination
+  namespace: orch
+spec:
+  selector:
+    app: orch-coordination
+  ports:
+    - name: https
+      port: 8766
+      targetPort: https
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: orch-coordination-netpol
+  namespace: orch
+spec:
+  podSelector:
+    matchLabels:
+      app: orch-coordination
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: orch-worker
+      ports:
+        - protocol: TCP
+          port: 8766

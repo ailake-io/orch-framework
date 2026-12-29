@@ -78,6 +78,7 @@ class RoutingPolicy(BaseModel):
     planner: bool = True  # triage_router writes each agent's task and the acceptance criteria QA checks
     max_review_rounds: int = Field(default=1, ge=0)  # QA rejection -> developer fixes -> QA re-checks
     parallel: bool = False  # run independent agents concurrently in a DAG during `orch run`
+    speculative_contracts: bool = True  # planner publishes shared API/type contracts up front in parallel runs
     max_cost_usd: float | None = Field(default=None, gt=0)  # optional per-session spend cap
     model_pricing: dict[str, dict[str, float]] = Field(default_factory=dict)  # optional USD/1M token overrides
 
@@ -87,6 +88,8 @@ class SecurityConfig(BaseModel):
     redact_secrets: bool = True
     require_merge_gate: bool = True
     gemini_cli_sandbox: Literal["auto", "required", "disabled"] = "required"
+    # Optional hardened container image for running CLI agents (`docker run --rm --cap-drop=ALL ...`).
+    cli_container_image: str | None = None
     blocked_commands: list[str] = Field(
         default_factory=lambda: [
             "rm -rf /",
