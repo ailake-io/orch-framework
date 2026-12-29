@@ -4,7 +4,7 @@
 deployment:
   mode: "local"                  # local | server | cloud (server/cloud exigem PostgreSQL)
   worktree_pool_size: 4
-  mcp_transport: "http"          # o runtime atual usa HTTP local
+  mcp_transport: "http"          # http (loopback com Bearer) | stdio (subprocesso por agente)
   mcp_host: "127.0.0.1"
   mcp_port: 8765
   db_path: ".orch/state.db"

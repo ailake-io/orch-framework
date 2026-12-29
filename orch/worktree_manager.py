@@ -5,6 +5,8 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import sys
 import tempfile
 import uuid
 from dataclasses import dataclass
@@ -84,6 +86,7 @@ class WorktreeManager:
         resume_existing: bool = False,
         base_branch: str | None = None,
         mcp_token: str | None = None,
+        mcp_transport: str = "http",
         merge_branches: list[str] | None = None,
     ) -> WorktreeSlot:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", agent_id):
@@ -169,8 +172,15 @@ class WorktreeManager:
                         f"Unable to combine prerequisite branch '{extra_branch}' into '{branch_name}': {m_err or m_out}"
                     )
 
-        self._inject_mcp_configs(resolved_wt_path, mcp_url, mcp_token=mcp_token)
+        self._inject_mcp_configs(
+            resolved_wt_path,
+            mcp_url,
+            mcp_token=mcp_token,
+            mcp_transport=mcp_transport,
+            agent_id=agent_id,
+        )
         self._install_trailer_hook(resolved_wt_path, agent_id, provider, requested_model, routed_model, task_id)
+        await self._activate_worktree_hook(resolved_wt_path, agent_id)
 
         slot = WorktreeSlot(slot_id=agent_id, path=resolved_wt_path, branch=branch_name, assigned_agent=agent_id)
         self.slots.append(slot)
@@ -314,6 +324,7 @@ class WorktreeManager:
         code, out, err = await self._git("worktree", "remove", str(worktree))
         if code != 0:
             return f"KEEP {agent_id}: worktree removal failed ({err.strip() or out.strip()})"
+        shutil.rmtree(self.repo_root / ".orch" / "worktree-hooks" / agent_id, ignore_errors=True)
         code, out, err = await self._git("branch", "-d", branch)
         if code != 0:
             return f"REMOVED {agent_id} worktree; branch removal failed ({err.strip() or out.strip()})"
@@ -344,22 +355,40 @@ class WorktreeManager:
                 and headers["Authorization"].startswith("Bearer ")
             )
 
+        def _valid_stdio_args(entry: dict[str, Any]) -> bool:
+            return (
+                isinstance(entry.get("command"), str)
+                and isinstance(entry.get("args"), list)
+                and all(isinstance(part, str) for part in entry["args"])
+                and "mcp" in entry["args"]
+                and "stdio" in entry["args"]
+            )
+
+        def _valid_claude_entry(entry: dict[str, Any]) -> bool:
+            if set(entry) <= {"type", "url", "headers"} and entry.get("type") == "http":
+                return isinstance(entry.get("url"), str) and _valid_headers(entry)
+            if set(entry) <= {"type", "command", "args"} and entry.get("type") == "stdio":
+                return _valid_stdio_args(entry)
+            return False
+
+        def _valid_gemini_entry(entry: dict[str, Any]) -> bool:
+            if set(entry) <= {"httpUrl", "headers"} and isinstance(entry.get("httpUrl"), str):
+                return _valid_headers(entry)
+            if set(entry) <= {"command", "args"}:
+                return _valid_stdio_args(entry)
+            return False
+
         expected = {
             ".mcp.json": lambda value: isinstance(value, dict)
             and isinstance(value.get("mcpServers"), dict)
             and set(value["mcpServers"]) == {"blackboard"}
             and isinstance(value["mcpServers"]["blackboard"], dict)
-            and set(value["mcpServers"]["blackboard"]) <= {"type", "url", "headers"}
-            and value["mcpServers"]["blackboard"].get("type") == "http"
-            and isinstance(value["mcpServers"]["blackboard"].get("url"), str)
-            and _valid_headers(value["mcpServers"]["blackboard"]),
+            and _valid_claude_entry(value["mcpServers"]["blackboard"]),
             ".gemini/settings.json": lambda value: isinstance(value, dict)
             and isinstance(value.get("mcpServers"), dict)
             and set(value["mcpServers"]) == {"blackboard"}
             and isinstance(value["mcpServers"]["blackboard"], dict)
-            and set(value["mcpServers"]["blackboard"]) <= {"httpUrl", "headers"}
-            and isinstance(value["mcpServers"]["blackboard"].get("httpUrl"), str)
-            and _valid_headers(value["mcpServers"]["blackboard"]),
+            and _valid_gemini_entry(value["mcpServers"]["blackboard"]),
         }
         to_remove: list[Path] = [meta_path]
         for relative, validate in expected.items():
@@ -396,11 +425,16 @@ class WorktreeManager:
                     content = codex_file.read_text(encoding="utf-8")
                 except (OSError, UnicodeError):
                     return False, "runtime file .codex/config.toml was changed; preserving it"
-                if not re.fullmatch(
+                http_match = re.fullmatch(
                     r'\[mcp_servers\.blackboard\]\s*url = "[^"\n]+"\s*'
                     r'(?:http_headers = \{ Authorization = "Bearer [^"\n]+" \}\s*)?',
                     content,
-                ):
+                )
+                stdio_match = re.fullmatch(
+                    r'\[mcp_servers\.blackboard\]\s*command = "[^"\n]+"\s*args = \[[^\n]+\]\s*',
+                    content,
+                )
+                if not (http_match or stdio_match):
                     return False, "runtime file .codex/config.toml was changed; preserving it"
                 expected_hash = metadata["Runtime-File-SHA256"].get(".codex/config.toml")
                 if expected_hash != hashlib.sha256(codex_file.read_bytes()).hexdigest():
@@ -434,7 +468,112 @@ class WorktreeManager:
         meta_file.write_text(json.dumps(meta, indent=2), encoding="utf-8")
         meta_file.chmod(0o600)
 
-    def _inject_mcp_configs(self, wt_path: Path, mcp_url: str, mcp_token: str | None = None) -> None:
+        def _clean(value: str) -> str:
+            return re.sub(r"[\r\n\x00]+", " ", str(value)).strip()
+
+        hook_dir = self.repo_root / ".orch" / "worktree-hooks" / agent_id
+        hook_dir.mkdir(parents=True, exist_ok=True)
+        hook_path = hook_dir / "prepare-commit-msg"
+        # Single-quoted heredoc guarantees trailer values are literal text, never executed by /bin/sh.
+        hook_script = (
+            "#!/bin/sh\n"
+            'MSG_FILE="$1"\n'
+            'if [ -z "$MSG_FILE" ] || [ ! -f "$MSG_FILE" ]; then exit 0; fi\n'
+            'if grep -q "^Agent-ID:" "$MSG_FILE"; then exit 0; fi\n'
+            "cat <<'ORCH_TRAILERS' >> \"$MSG_FILE\"\n"
+            "\n"
+            f"Agent-ID: {_clean(agent_id)}\n"
+            f"Model-Provider: {_clean(provider)}\n"
+            f"Requested-Model: {_clean(requested_model)}\n"
+            f"Routed-Model: {_clean(routed_model)}\n"
+            f"Task-ID: {_clean(task_id)}\n"
+            "ORCH_TRAILERS\n"
+        )
+        hook_path.write_text(hook_script, encoding="utf-8")
+        hook_path.chmod(0o700)
+
+    async def _activate_worktree_hook(self, wt_path: Path, agent_id: str) -> None:
+        hook_dir = (self.repo_root / ".orch" / "worktree-hooks" / agent_id).resolve()
+        if not hook_dir.is_dir():
+            return
+        code, _, _ = await self._git("config", "extensions.worktreeConfig", "true")
+        if code != 0:
+            return
+        await self._git("config", "--worktree", "core.hooksPath", str(hook_dir), cwd=wt_path)
+
+    def _inject_mcp_configs(
+        self,
+        wt_path: Path,
+        mcp_url: str,
+        mcp_token: str | None = None,
+        *,
+        mcp_transport: str = "http",
+        agent_id: str | None = None,
+    ) -> None:
+        if mcp_transport == "stdio":
+            stdio_args = [
+                "-m",
+                "orch.cli",
+                "mcp",
+                "stdio",
+                "--agent",
+                agent_id or wt_path.name,
+                "--repo",
+                str(self.repo_root),
+            ]
+            # 1. Claude Code (.mcp.json)
+            claude_path = wt_path / ".mcp.json"
+            claude_path.write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "blackboard": {
+                                "type": "stdio",
+                                "command": sys.executable,
+                                "args": stdio_args,
+                            }
+                        }
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            claude_path.chmod(0o600)
+
+            # 2. Gemini CLI (.gemini/settings.json)
+            gemini_dir = wt_path / ".gemini"
+            gemini_dir.mkdir(exist_ok=True)
+            gemini_path = gemini_dir / "settings.json"
+            gemini_path.write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "blackboard": {
+                                "command": sys.executable,
+                                "args": stdio_args,
+                            }
+                        }
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            gemini_path.chmod(0o600)
+
+            # 3. Codex CLI (.codex/config.toml)
+            codex_dir = wt_path / ".codex"
+            codex_dir.mkdir(exist_ok=True)
+            args_toml = ", ".join(json.dumps(part) for part in stdio_args)
+            codex_toml = (
+                "[mcp_servers.blackboard]\n"
+                f"command = {json.dumps(sys.executable)}\n"
+                f"args = [{args_toml}]\n"
+            )
+            codex_path = codex_dir / "config.toml"
+            codex_path.write_text(codex_toml, encoding="utf-8")
+            codex_path.chmod(0o600)
+            return
+
         headers = {"Authorization": f"Bearer {mcp_token}"} if mcp_token else None
 
         # 1. Claude Code (.mcp.json)
@@ -673,6 +812,35 @@ class WorktreeManager:
             await self._git("merge", "--abort")
             return False, err or out
         return True, out or f"Merged {branch} into {base_branch}"
+
+    async def sync_branch_with_base(self, branch: str) -> tuple[bool, str]:
+        """Selectively rebase a clean managed agent worktree onto the latest integration branch."""
+        base_branch = await self.ensure_repo_initialized()
+        if not branch.startswith("ai/") or "/" not in branch:
+            return False, f"Branch '{branch}' is not an orch agent branch"
+        agent_id = branch.split("/", 1)[1]
+        worktrees_root = self.base_dir.resolve()
+        worktree = (worktrees_root / agent_id).resolve()
+        if not worktree.is_dir():
+            return False, f"Agent worktree does not exist: {worktree}"
+        try:
+            worktree.relative_to(worktrees_root)
+        except ValueError:
+            return False, "Agent worktree escapes the configured worktree pool"
+        code, checked, err = await self._git("branch", "--show-current", cwd=worktree)
+        if code != 0 or checked.strip() != branch:
+            return False, f"Worktree is not on '{branch}': {err or checked.strip()}"
+        dirty, dirty_reason = await self._worktree_has_user_changes(worktree)
+        if dirty:
+            return False, f"Worktree has uncommitted changes ({dirty_reason}); skipping rebase."
+        anc_code, _, _ = await self._git("merge-base", "--is-ancestor", base_branch, "HEAD", cwd=worktree)
+        if anc_code == 0:
+            return True, f"{branch} is already up to date with {base_branch}"
+        r_code, r_out, r_err = await self._git("rebase", base_branch, cwd=worktree)
+        if r_code != 0:
+            await self._git("rebase", "--abort", cwd=worktree)
+            return False, f"Rebase conflict on {branch} against {base_branch} (aborted cleanly): {r_err or r_out}"
+        return True, f"Rebased {branch} onto {base_branch}"
 
 
 def _normalize_whitespace(path: Path) -> bool:

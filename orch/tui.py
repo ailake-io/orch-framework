@@ -70,7 +70,7 @@ class OrchTUI(App):
                 yield Static("Diff & Git Trailers Inspector (Ctrl+M to Merge)", id="diff-header")
                 yield RichLog(id="diff-view", highlight=True, markup=False)
         yield Input(
-            placeholder="Command: /task <prompt> | @<agent> <msg> | /gate | /merge | /cancel | /history",
+            placeholder="Command: /task <prompt> | @<agent> <msg> | /gate | /merge | /sync | /cancel | /history",
             id="command-input",
         )
         yield Footer()
@@ -308,6 +308,18 @@ class OrchTUI(App):
                         f"([cyan]{item['agent_id']}[/cyan]{parent}): {item['summary']} (${item['cost_usd']:.4f})"
                     )
             bb.write(f"[dim]Loaded {len(rows)} history entries (filters={filters or 'none'})[/dim]")
+
+        elif raw == "/sync" or raw.startswith("/sync "):
+            target = raw.split(" ", 1)[1].strip() if " " in raw else ""
+            agent_ids = [target] if target else None
+            results = await self.engine.sync_peer_worktrees(agent_ids=agent_ids)
+            if not results:
+                bb.write("[dim]No peer worktrees require sync.[/dim]")
+            else:
+                for aid, (ok, detail) in results.items():
+                    color = "green" if ok else "red"
+                    bb.write(f"[bold {color}]sync {aid}:[/bold {color}] {detail}")
+            self._refresh_agents_table()
 
         elif raw.startswith("/merge "):
             self.selected_agent_id = raw.split(" ", 1)[1].strip()

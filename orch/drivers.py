@@ -20,7 +20,7 @@ import httpx
 from orch.api_workspace import AgentWorkspace
 from orch.config import OrchConfig, provider_endpoint
 from orch.mcp_server import SharedMCPServer
-from orch.security import sanitized_process_environment
+from orch.security import SecretRedactor, sanitized_process_environment
 
 _REAL_ASYNC_CLIENT = httpx.AsyncClient
 
@@ -161,6 +161,9 @@ class HybridAgentDriver:
         self.config = config
         self.mcp = mcp_server
         self._pooled_clients: dict[float, httpx.AsyncClient] = {}
+        # Bounded per-agent session memory for direct API calls when continue_session=True.
+        self._api_sessions: dict[str, list[dict[str, str]]] = {}
+        self._redactor = SecretRedactor()
 
     @asynccontextmanager
     async def _http_client(self, timeout: float):
@@ -357,16 +360,43 @@ class HybridAgentDriver:
                         allowed_write_prefixes=allowed_write_prefixes,
                     )
             else:
+                effective_prompt = dynamic_prompt
+                if continue_session:
+                    prior_turns = self._api_sessions.get(agent_id, [])
+                    if prior_turns:
+                        history_lines = []
+                        for idx, entry in enumerate(prior_turns, start=1):
+                            files_note = f" (files: {entry['files']})" if entry.get("files") else ""
+                            history_lines.append(f"[Turn {idx}{files_note}] {entry['summary']}")
+                        effective_prompt = (
+                            "=== PREVIOUS SESSION TURNS (for continuity) ===\n"
+                            + "\n".join(history_lines)
+                            + "\n\n"
+                            + dynamic_prompt
+                        )
                 res = await self._run_api(
                     agent_id=agent_id,
                     provider=provider,
                     model=model,
                     system_prefix=system_prefix,
-                    dynamic_prompt=dynamic_prompt,
+                    dynamic_prompt=effective_prompt,
                     worktree_path=worktree_path,
                     allow_tools=allow_tools,
                     allowed_write_prefixes=allowed_write_prefixes,
                 )
+                if allow_tools and agent_id != "planner":
+                    clean_out, _ = self._redactor.redact((res.output_text or "").strip())
+                    entry = {
+                        "files": ", ".join(res.files_modified[:20]),
+                        "summary": clean_out[-1200:] if clean_out else ("completed" if res.success else "failed"),
+                    }
+                    if not continue_session:
+                        self._api_sessions[agent_id] = [entry]
+                    else:
+                        turns = self._api_sessions.setdefault(agent_id, [])
+                        turns.append(entry)
+                        if len(turns) > 4:
+                            del turns[:-4]
         except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError) as exc:
             res = DriverResult(
                 agent_id=agent_id,

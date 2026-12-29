@@ -4,12 +4,14 @@ import hmac
 import json
 import re
 import secrets
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
-from typing import Any
+from typing import Any, TextIO
 
+from orch import __version__
 from orch.ast_compressor import RepoMapExtractor
 from orch.security import PathJail, SecurityViolationError
 from orch.storage import BlackboardStore
@@ -20,11 +22,19 @@ _REDACTED_PLACEHOLDER_RE = re.compile(r"\[REDACTED:[A-Z0-9_]+\]")
 class SharedMCPServer:
     """Lightweight JSON-RPC / MCP-compatible local bridge shared by all CLI & API workers."""
 
-    def __init__(self, store: BlackboardStore, repo_root: Path, host: str = "127.0.0.1", port: int = 8765) -> None:
+    def __init__(
+        self,
+        store: BlackboardStore,
+        repo_root: Path,
+        host: str = "127.0.0.1",
+        port: int = 8765,
+        transport: str = "http",
+    ) -> None:
         self.store = store
         self.repo_root = repo_root
         self.host = host
         self.port = port
+        self.transport = transport
         self.repo_mapper = RepoMapExtractor()
         self._server: ThreadingHTTPServer | None = None
         self._thread: Thread | None = None
@@ -34,6 +44,8 @@ class SharedMCPServer:
 
     @property
     def url(self) -> str:
+        if self.transport == "stdio":
+            return "stdio://orch-mcp"
         return f"http://{self.host}:{self.port}/mcp"
 
     def agent_token(self, agent_id: str) -> str:
@@ -283,7 +295,94 @@ class SharedMCPServer:
 
         return {"ok": False, "error": f"Unknown tool: {tool_name}"}
 
+    def handle_rpc_request(self, agent_id: str, body: dict[str, Any]) -> dict[str, Any] | None:
+        """Process one JSON-RPC 2.0 MCP message; returns None for notifications."""
+        method = body.get("method", "")
+
+        if method == "initialize":
+            result: dict[str, Any] = {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "orch-mcp", "version": __version__},
+            }
+        elif method == "notifications/initialized":
+            return None
+        elif method == "ping":
+            result = {}
+        elif method == "tools/list":
+            result = {"tools": self.tool_definitions()}
+        elif method == "tools/call":
+            params = body.get("params", {})
+            if not isinstance(params, dict) or not isinstance(params.get("arguments", {}), dict):
+                tool_result: dict[str, Any] = {
+                    "ok": False,
+                    "error": "Tool parameters and arguments must be objects",
+                }
+            else:
+                try:
+                    tool_result = self.dispatch_tool(
+                        agent_id,
+                        params.get("name", ""),
+                        params.get("arguments", {}),
+                    )
+                except (KeyError, TypeError, ValueError) as exc:
+                    tool_result = {"ok": False, "error": f"Invalid tool arguments: {exc}"}
+            # Include both standard MCP content/isError and structured fields for backward compatibility.
+            result = {
+                **tool_result,
+                "content": [{"type": "text", "text": json.dumps(tool_result, ensure_ascii=False)}],
+                "isError": not bool(tool_result.get("ok", True)),
+            }
+        else:
+            result = {"status": "orch-mcp-ready"}
+
+        return {"jsonrpc": "2.0", "id": body.get("id", 1), "result": result}
+
+    def serve_stdio(
+        self,
+        agent_id: str,
+        input_stream: TextIO | None = None,
+        output_stream: TextIO | None = None,
+    ) -> None:
+        """Serve newline-delimited JSON-RPC 2.0 MCP messages over stdio for ``agent_id``."""
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", agent_id):
+            raise ValueError(f"Invalid agent ID for MCP stdio transport: {agent_id!r}")
+        reader = input_stream if input_stream is not None else sys.stdin
+        writer = output_stream if output_stream is not None else sys.stdout
+        for raw_line in reader:
+            line = raw_line.strip()
+            if not line:
+                continue
+            if len(line.encode("utf-8")) > 1_048_576:
+                error_resp = {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32600, "message": "Request too large"},
+                }
+                writer.write(json.dumps(error_resp, ensure_ascii=False) + "\n")
+                writer.flush()
+                continue
+            try:
+                body = json.loads(line)
+                if not isinstance(body, dict):
+                    raise ValueError("JSON-RPC request must be an object")
+            except (ValueError, json.JSONDecodeError):
+                error_resp = {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32700, "message": "Parse error"},
+                }
+                writer.write(json.dumps(error_resp, ensure_ascii=False) + "\n")
+                writer.flush()
+                continue
+            response = self.handle_rpc_request(agent_id, body)
+            if response is not None:
+                writer.write(json.dumps(response, ensure_ascii=False) + "\n")
+                writer.flush()
+
     def start_background(self) -> None:
+        if self.transport == "stdio":
+            return
         parent = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -330,48 +429,13 @@ class SharedMCPServer:
                 except (ValueError, UnicodeDecodeError):
                     self.send_error(400, "Malformed JSON request")
                     return
-                method = body.get("method", "")
-
-                if method == "initialize":
-                    result: dict[str, Any] = {
-                        "protocolVersion": "2024-11-05",
-                        "capabilities": {"tools": {}},
-                        "serverInfo": {"name": "orch-mcp", "version": "0.1.0"},
-                    }
-                elif method == "notifications/initialized":
+                rpc_resp = parent.handle_rpc_request(agent_id, body)
+                if rpc_resp is None:
                     self.send_response(204)
                     self.end_headers()
                     return
-                elif method == "ping":
-                    result = {}
-                elif method == "tools/list":
-                    result = {"tools": parent.tool_definitions()}
-                elif method == "tools/call":
-                    params = body.get("params", {})
-                    if not isinstance(params, dict) or not isinstance(params.get("arguments", {}), dict):
-                        tool_result: dict[str, Any] = {
-                            "ok": False,
-                            "error": "Tool parameters and arguments must be objects",
-                        }
-                    else:
-                        try:
-                            tool_result = parent.dispatch_tool(
-                                agent_id,
-                                params.get("name", ""),
-                                params.get("arguments", {}),
-                            )
-                        except (KeyError, TypeError, ValueError) as exc:
-                            tool_result = {"ok": False, "error": f"Invalid tool arguments: {exc}"}
-                    # Include both standard MCP content/isError and structured fields for backward compatibility.
-                    result = {
-                        **tool_result,
-                        "content": [{"type": "text", "text": json.dumps(tool_result, ensure_ascii=False)}],
-                        "isError": not bool(tool_result.get("ok", True)),
-                    }
-                else:
-                    result = {"status": "orch-mcp-ready"}
 
-                resp = json.dumps({"jsonrpc": "2.0", "id": body.get("id", 1), "result": result}).encode("utf-8")
+                resp = json.dumps(rpc_resp, ensure_ascii=False).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(resp)))

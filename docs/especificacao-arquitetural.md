@@ -10,7 +10,7 @@
 
 O código atual oferece TUI (`orch`) e modo headless (`orch run --headless`), configuração declarativa por `agents.yaml` com aprovação criptográfica (`orch trust`), agente planejador (`triage_router`) + loop de revisão QA, worktree por agente/tarefa, drivers híbridos para CLIs e APIs (incluindo qualquer API OpenAI/Anthropic/Gemini compatível e CLIs via `command`), Blackboard e histórico em SQLite ou PostgreSQL (`fail-closed` em produção), retenção e controles de histórico (`history.enabled`, `track_diffs`, `retention_days`), Merge Gate (com `isolate_home` e opção `container_image` Docker), serviço remoto de coordenação (`orch coordination serve` com leases, replicação de Blackboard, estado/artefatos de workspace, ACL por SHA-256, rate limit e `/metrics`), suporte a monorepo (`subdir`, `scope`, fan-in de branches no mesmo repo) e DAG multi-repositório via `orch workspace` (incluindo `plan`, `ui` TUI e `web` read-only local). O servidor MCP local escuta em loopback com autenticação por token Bearer por agente, revogado ao fim de cada turno, e proteção contra CSRF/DNS rebinding.
 
-Seguem como itens de evolução futura (arquitetura-alvo ainda não implementados): decomposição paralela automática no single-repo `orch run` com contratos especulativos, `tree-sitter`, pool de worktrees pré-aquecidos com cache compartilhado, sincronização/rebase seletivo pós-merge (`sync_required`), transporte MCP `stdio`, Redis/pub-sub distribuído, painel Web interativo e API/webhooks de control plane, daemon anexável em servidor, OpenTelemetry, mTLS/JWT e sandbox de microVM/Kubernetes para agentes CLI. O DAG multi-repositório pode ser sugerido por `orch workspace plan`, mas é revisado pelo operador antes da execução, e merges entre repositórios distintos não são uma transação Git atômica.
+Seguem como itens de evolução futura (arquitetura-alvo ainda não implementados): decomposição paralela automática no single-repo `orch run` com contratos especulativos, `tree-sitter`, pool de worktrees pré-aquecidos com cache compartilhado, Redis/pub-sub distribuído, painel Web interativo e API/webhooks de control plane, daemon anexável em servidor, OpenTelemetry, mTLS/JWT e sandbox de microVM/Kubernetes para agentes CLI. O DAG multi-repositório pode ser sugerido por `orch workspace plan`, mas é revisado pelo operador antes da execução, e merges entre repositórios distintos não são uma transação Git atômica.
 
 ---
 
@@ -76,7 +76,7 @@ O diagrama abaixo representa o desenho-alvo; componentes como Web, DAG de triage
 * **Alvo futuro:** Pool pré-aquecido, compartilhamento seguro de caches e medição de latência de provisionamento.
 
 ### 3.2. Rastreabilidade Nativa no Git
-* **Implementado:** Os commits criados por `WorktreeManager.commit_agent_changes` recebem identidade Git do agente e trailers com agente, provedor, modelo solicitado/roteado e tarefa. A autoria é aplicada pelo ambiente do subprocesso; commits manuais do agente não são interceptados por um hook global.
+* **Implementado:** Os commits criados por `WorktreeManager.commit_agent_changes` recebem identidade Git do agente e trailers com agente, provedor, modelo solicitado/roteado e tarefa. Além disso, o provisionamento instala um hook `prepare-commit-msg` idempotente e isolado por worktree (`.orch/worktree-hooks/<agent_id>`, via `extensions.worktreeConfig` + `core.hooksPath`, sem alterar `.git/hooks`), garantindo os trailers também em commits manuais realizados por CLIs dentro do worktree.
 * **Formato de trailers atual:**
   ```text
   Agent-ID: backend
@@ -85,12 +85,11 @@ O diagrama abaixo representa o desenho-alvo; componentes como Web, DAG de triage
   Routed-Model: claude-sonnet-4-6
   Task-ID: T-1234
   ```
-* **Alvo futuro:** Um hook gerenciado que valide trailers em todos os commits feitos dentro do worktree.
 
 ### 3.3. Compartilhamento Assíncrono (Blackboard + MCP)
 * **Implementado:** O servidor HTTP local implementa o handshake MCP (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`) e expõe `acquire_lock`, `release_lock`, `publish_contract`, `get_delta_events`, `get_repo_map`, `safe_write_file` e `read_peer_artifact` (leitura isolada e redigida do worktree de outro agente). O estado do Blackboard fica em SQLite (local) ou PostgreSQL (quando configurado ou em modo `server`/`cloud`/`ORCH_ENV=production`) e os eventos podem ser consultados por ID incremental.
 * **Coordenação local e remota:** Antes de uma tarefa ou limpeza, o `orch` adquire lease exclusivo de worktree e slot de capacidade. SQLite local coordena processos/clones na mesma máquina; para hosts diferentes, `orch coordination serve` coordena leases, eventos do Blackboard e estado/artefatos de workspace com revisão CAS, ACL por SHA-256, rate limit, cotas, `/readyz` e `/metrics`. O serviço só aceita HTTP em loopback (ou atrás de `--trusted-proxy`); acesso externo requer HTTPS.
-* **Limites atuais:** O endpoint MCP local exige token Bearer por agente (revogado ao fim do turno) e bloqueia origens cross-site/DNS rebinding, mas continua restrito a loopback (transporte `stdio` ainda não implementado). A notificação em tempo real entre processos ainda usa polling (com `known_revision` no workspace) em vez de pub/sub distribuído.
+* **Limites atuais:** O endpoint MCP local suporta `http` (loopback com token Bearer por agente revogado ao fim do turno e bloqueio de CSRF/DNS rebinding) e `stdio` (`orch mcp stdio --agent <id>`, sem porta de rede). A notificação em tempo real entre processos ainda usa polling (com `known_revision` no workspace) em vez de pub/sub distribuído.
 
 ### 3.4. Roteamento Inteligente e Economia de Tokens
 * **Implementado:** `routing_policy.roles` escolhe agentes e modelos por papel; o planejador (`routing_policy.planner`, usando `triage_router`) decompõe o pedido em tarefas por agente e critérios de aceite verificados pelo QA, e `orch workspace plan` gera DAGs revisáveis multi-repositório. O `RepoMapExtractor` constrói mapa compacto com AST Python (incluindo tipos e decoradores), regex para outras linguagens, `.gitignore` e cache por arquivo. Falhas podem acionar `escalate_to`, retries no mesmo worktree, overflow de 429 para OpenRouter (opt-in) e `fallback_chain`; o teto `max_cost_usd` protege contra gastos excessivos.
@@ -100,7 +99,7 @@ O diagrama abaixo representa o desenho-alvo; componentes como Web, DAG de triage
 ### 3.5. Merge Gate e Sincronização Seletiva
 * Nenhuma IA realiza o merge pela interface normal; o operador pode integrar uma branch `MERGE_READY` pela TUI ou comando `/merge` (ou via `--headless --merge`). Ao integrar com sucesso, o orquestrador publica o evento `sync_required` no Blackboard indicando a branch integrada e os agentes afetados.
 * O Merge Gate executa `git diff --check` e os comandos em `merge_gate.commands`, como listas de argumentos sem shell, com timeout. As verificações rodam quando o agente termina e novamente no merge. Uma falha preserva branch e trabalho.
-* **Alvo futuro:** Rebase seletivo automático dos worktrees dependentes ao receber `sync_required`.
+* **Sincronização seletiva pós-merge:** `WorktreeManager.sync_branch_with_base`, `OrchestratorEngine.sync_peer_worktrees` e o comando `/sync [agente]` na TUI executam `git rebase` seletivo de worktrees limpos sobre a branch de integração atualizada, abortando de forma limpa em caso de conflito e registrando `worktree_synced` / `worktree_sync_conflict` no Blackboard.
 
 ---
 
@@ -134,7 +133,7 @@ Os drivers normalizam respostas em `DriverResult`. O código atual usa processos
 Quando configurado, o driver escala uma execução malsucedida para `escalate_to`; erros de rate limit no caminho CLI podem transbordar para OpenRouter se houver chave. Isso não equivale a replanejamento automático da tarefa.
 
 ### Continuidade de Sessão
-* A continuação depende das flags suportadas pelo driver/CLI; atualmente `--continue` é enviada ao Claude CLI. Gemini, Codex e chamadas de API não recebem o mesmo mecanismo de retomada.
+* CLIs Claude e Gemini recebem retomada de sessão nativa nos turnos de continuação/correção; chamadas de API direta mantêm memória compacta e redigida dos últimos turnos por agente quando `continue_session=True` (usada em diretivas `@<agente>` e tentativas de correção do Merge Gate). Codex permanece efêmero (`--ephemeral`).
 * A TUI permite trocar modelo/provedor (`/model`, `/switch`) e fixar rota (`/pin-all`) para turnos subsequentes. A tarefa atual não é migrada em tempo real.
 
 ---
@@ -183,7 +182,7 @@ merge_gate:
   timeout_seconds: 600
 ```
 
-`triage_router` é usado pelo agente planejador em `orch run` (quando `planner` ou `auto_triage` está ativo) e em `orch workspace plan`. `deployment.mode` (`server`/`cloud`) aplica fail-closed contra SQLite exigindo PostgreSQL; `deployment.mcp_transport` atualmente suporta apenas `http` no runtime.
+`triage_router` é usado pelo agente planejador em `orch run` (quando `planner` ou `auto_triage` está ativo) e em `orch workspace plan`. `deployment.mode` (`server`/`cloud`) aplica fail-closed contra SQLite exigindo PostgreSQL; `deployment.mcp_transport` aceita `http` (padrão) e `stdio`.
 
 ---
 

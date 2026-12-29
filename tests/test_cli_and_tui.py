@@ -21,8 +21,9 @@ def _init_git_repo(repo: Path) -> None:
     subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
     subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True)
     subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    (repo / ".gitignore").write_text(".orch/\n", encoding="utf-8")
     (repo / "README.md").write_text("hello\n", encoding="utf-8")
-    subprocess.run(["git", "add", "README.md"], cwd=repo, check=True)
+    subprocess.run(["git", "add", ".gitignore", "README.md"], cwd=repo, check=True)
     subprocess.run(["git", "commit", "-q", "-m", "initial"], cwd=repo, check=True)
 
 
@@ -273,3 +274,194 @@ def test_orch_tui_status_bar_history_filter_and_cancel(tmp_path: Path, monkeypat
     assert "$0.1250" in status_text
     assert "$1.2500 cap" in status_text
     assert "tui history entry" in hist_text
+
+
+def test_mcp_stdio_transport_and_worktree_lifecycle(tmp_path: Path) -> None:
+    import io
+
+    from orch.worktree_manager import WorktreeManager
+
+    _init_git_repo(tmp_path)
+    store = BlackboardStore(tmp_path / ".orch" / "state.db")
+    server = SharedMCPServer(store, tmp_path, transport="stdio")
+    assert server.url == "stdio://orch-mcp"
+    # start_background() must be a no-op in stdio mode
+    server.start_background()
+    assert server._server is None
+
+    requests = "\n".join([
+        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+        json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+        json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}),
+        json.dumps({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "publish_contract", "arguments": {"summary": "stdio ok"}},
+        }),
+        "{bad json",
+    ]) + "\n"
+    out_buf = io.StringIO()
+    server.serve_stdio("backend", input_stream=io.StringIO(requests), output_stream=out_buf)
+    lines = [json.loads(line) for line in out_buf.getvalue().splitlines() if line.strip()]
+    assert len(lines) == 5  # notification emits no response
+    assert lines[0]["result"]["serverInfo"]["name"] == "orch-mcp"
+    assert lines[1]["result"] == {}
+    assert len(lines[2]["result"]["tools"]) == 7
+    assert lines[3]["result"]["ok"] is True
+    assert lines[4]["error"]["code"] == -32700
+    store.close()
+
+    # WorktreeManager injects stdio MCP configs and cleans them safely after merge
+    mgr = WorktreeManager(tmp_path, require_merge_gate=False)
+    slot = asyncio.run(
+        mgr.provision_slot(
+            agent_id="backend",
+            provider="claude",
+            requested_model="claude-sonnet-4-6",
+            routed_model="claude-sonnet-4-6",
+            task_id="T-stdio",
+            mcp_url="stdio://orch-mcp",
+            mcp_transport="stdio",
+        )
+    )
+    claude_cfg = json.loads((slot.path / ".mcp.json").read_text(encoding="utf-8"))
+    assert claude_cfg["mcpServers"]["blackboard"]["type"] == "stdio"
+    assert "stdio" in claude_cfg["mcpServers"]["blackboard"]["args"]
+    codex_cfg = (slot.path / ".codex" / "config.toml").read_text(encoding="utf-8")
+    assert "command = " in codex_cfg and '"stdio"' in codex_cfg
+
+    cleaned = asyncio.run(mgr.cleanup_worktrees(apply=True))
+    assert any("REMOVED backend" in line for line in cleaned)
+    assert not (tmp_path / ".orch" / "worktree-hooks" / "backend").exists()
+
+
+def test_worktree_trailer_hook_and_selective_sync(tmp_path: Path) -> None:
+    from orch.worktree_manager import WorktreeManager
+
+    _init_git_repo(tmp_path)
+    mgr = WorktreeManager(tmp_path, require_merge_gate=False)
+    backend = asyncio.run(
+        mgr.provision_slot(
+            agent_id="backend",
+            provider="claude",
+            requested_model="claude-sonnet-4-6",
+            routed_model="claude-sonnet-4-6",
+            task_id="T-hook",
+            mcp_url="http://127.0.0.1:8765/mcp",
+        )
+    )
+    frontend = asyncio.run(
+        mgr.provision_slot(
+            agent_id="frontend",
+            provider="gemini",
+            requested_model="gemini-3.5-flash",
+            routed_model="gemini-3.5-flash",
+            task_id="T-fe",
+            mcp_url="http://127.0.0.1:8765/mcp",
+        )
+    )
+    qa = asyncio.run(
+        mgr.provision_slot(
+            agent_id="qa",
+            provider="codex",
+            requested_model="gpt-5.2-codex",
+            routed_model="gpt-5.2-codex",
+            task_id="T-qa",
+            mcp_url="http://127.0.0.1:8765/mcp",
+        )
+    )
+
+    # Manual commit inside worktree automatically gets trailers via per-worktree prepare-commit-msg hook
+    (backend.path / "api.py").write_text("API = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "api.py"], cwd=backend.path, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "manual agent commit"], cwd=backend.path, check=True)
+    commit_msg = subprocess.run(
+        ["git", "log", "-1", "--format=%B"], cwd=backend.path, capture_output=True, text=True, check=True
+    ).stdout
+    assert "Agent-ID: backend" in commit_msg
+    assert "Task-ID: T-hook" in commit_msg
+    assert commit_msg.count("Agent-ID:") == 1
+    assert not (tmp_path / ".git" / "hooks" / "prepare-commit-msg").exists()
+
+    # Merge backend into main; frontend has a non-conflicting change, qa has a conflicting change
+    merged, _ = asyncio.run(mgr.merge_branch(backend.branch))
+    assert merged is True
+
+    (frontend.path / "ui.ts").write_text("export const UI = 1;\n", encoding="utf-8")
+    asyncio.run(mgr.commit_agent_changes(frontend, "feat(frontend): ui", "gemini", "g", "g", "T-fe"))
+    fe_msg = subprocess.run(
+        ["git", "log", "-1", "--format=%B"], cwd=frontend.path, capture_output=True, text=True, check=True
+    ).stdout
+    assert fe_msg.count("Agent-ID:") == 1  # idempotent hook: no duplicated trailers
+
+    (qa.path / "api.py").write_text("API = 999\n", encoding="utf-8")
+    asyncio.run(mgr.commit_agent_changes(qa, "feat(qa): conflicting api", "codex", "c", "c", "T-qa"))
+
+    ok_fe, msg_fe = asyncio.run(mgr.sync_branch_with_base(frontend.branch))
+    assert ok_fe is True and "Rebased ai/frontend" in msg_fe
+    assert (frontend.path / "api.py").is_file()
+
+    ok_qa, msg_qa = asyncio.run(mgr.sync_branch_with_base(qa.branch))
+    assert ok_qa is False and "conflict" in msg_qa.lower()
+    # Rebase must have been cleanly aborted leaving no merge/rebase debris
+    qa_status = subprocess.run(
+        ["git", "status", "--porcelain"], cwd=qa.path, capture_output=True, text=True, check=True
+    ).stdout
+    assert "UU" not in qa_status
+
+
+def test_api_driver_continue_session_carries_redacted_turn_context(tmp_path: Path) -> None:
+    from orch.drivers import HybridAgentDriver
+
+    config = OrchConfig(
+        providers={"openrouter": ProviderConfig(auth="api_key", models={"balanced": "bal-m"})},
+    )
+    driver = HybridAgentDriver(config=config, mcp_server=None)  # type: ignore[arg-type]
+    seen_prompts: list[str] = []
+
+    async def fake_run_api(*, dynamic_prompt: str, **_):
+        seen_prompts.append(dynamic_prompt)
+        return DriverResult(
+            agent_id="backend",
+            provider="openrouter",
+            auth_mode="api_key",
+            requested_model="bal-m",
+            routed_model="bal-m",
+            output_text="Edited auth.py with key sk-ant-abcdefghijklmnopqrstuvwxyz123456",
+            files_modified=["auth.py"],
+            success=True,
+        )
+
+    driver._run_api = fake_run_api  # type: ignore[method-assign]
+
+    asyncio.run(
+        driver.execute(
+            agent_id="backend",
+            provider="openrouter",
+            model="bal-m",
+            system_prefix="sys",
+            dynamic_prompt="first turn",
+            worktree_path=tmp_path,
+            continue_session=False,
+        )
+    )
+    asyncio.run(
+        driver.execute(
+            agent_id="backend",
+            provider="openrouter",
+            model="bal-m",
+            system_prefix="sys",
+            dynamic_prompt="second turn",
+            worktree_path=tmp_path,
+            continue_session=True,
+        )
+    )
+
+    assert "PREVIOUS SESSION TURNS" not in seen_prompts[0]
+    assert "PREVIOUS SESSION TURNS" in seen_prompts[1]
+    assert "auth.py" in seen_prompts[1]
+    assert "[REDACTED:ANTHROPIC_KEY]" in seen_prompts[1]
+    assert "sk-ant-" not in seen_prompts[1]
+

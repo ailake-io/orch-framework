@@ -201,6 +201,12 @@ def main() -> None:
         help="Allow HTTP on a private interface when a trusted reverse proxy provides HTTPS",
     )
 
+    mcp_p = sub.add_parser("mcp", help="Run the MCP Blackboard bridge")
+    mcp_sub = mcp_p.add_subparsers(dest="mcp_command", required=True)
+    mcp_stdio = mcp_sub.add_parser("stdio", help="Serve JSON-RPC 2.0 MCP tools over stdio for one agent")
+    mcp_stdio.add_argument("--agent", required=True, help="Agent id bound to this stdio MCP session")
+    mcp_stdio.add_argument("--repo", default=None, help="Repository root path (defaults to cwd)")
+
     run_p = sub.add_parser("run", help="Run a development task (TUI or one-shot --headless)")
     run_p.add_argument("prompt", nargs="?", default=None, help="Development task prompt")
     run_p.add_argument("--headless", action="store_true", help="Run one task without the TUI")
@@ -316,6 +322,33 @@ def main() -> None:
             host=args.host, port=args.port, certfile=args.certfile, keyfile=args.keyfile,
             trusted_proxy=args.trusted_proxy,
         )
+        return
+
+    if args.command == "mcp" and args.mcp_command == "stdio":
+        from orch.config import load_config
+        from orch.coordination import CoordinatedBlackboard, RemoteLeaseCoordinator, lease_coordinator, repository_namespace
+        from orch.mcp_server import SharedMCPServer
+        from orch.storage import create_store
+
+        target_root = Path(args.repo).expanduser().resolve() if args.repo else repo_root.resolve()
+        cfg = load_config(target_root)
+        store = create_store(
+            target_root,
+            db_path=cfg.deployment.db_path,
+            deployment_mode=cfg.deployment.mode,
+            database_url_env=cfg.deployment.database_url_env,
+        )
+        coordinator = lease_coordinator(target_root)
+        blackboard = CoordinatedBlackboard(store, coordinator, repository_namespace(target_root))
+        server = SharedMCPServer(store=blackboard, repo_root=target_root, transport="stdio")
+        try:
+            server.serve_stdio(args.agent)
+        except ValueError as exc:
+            parser.error(str(exc))
+        finally:
+            if isinstance(coordinator, RemoteLeaseCoordinator):
+                coordinator.close()
+            store.close()
         return
 
     if args.command == "history":
