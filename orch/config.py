@@ -23,6 +23,8 @@ class DeploymentConfig(BaseModel):
     mcp_port: int = 8765
     db_path: str = ".orch/state.db"
     database_url_env: str = "ORCH_DATABASE_URL"
+    webhook_url: str | None = None
+    webhook_secret_env: str = "ORCH_WEBHOOK_SECRET"
 
 
 class ProviderConfig(BaseModel):
@@ -73,6 +75,7 @@ class RoutingPolicy(BaseModel):
     max_agent_retries: int = Field(default=1, ge=0)  # recovery runs for a failed agent before the pipeline stops
     planner: bool = True  # triage_router writes each agent's task and the acceptance criteria QA checks
     max_review_rounds: int = Field(default=1, ge=0)  # QA rejection -> developer fixes -> QA re-checks
+    parallel: bool = False  # run independent agents concurrently in a DAG during `orch run`
     max_cost_usd: float | None = Field(default=None, gt=0)  # optional per-session spend cap
     model_pricing: dict[str, dict[str, float]] = Field(default_factory=dict)  # optional USD/1M token overrides
 
@@ -199,8 +202,10 @@ def sensitive_config_keys(raw: dict[str, Any]) -> list[str]:
     """Settings in a repository config that execute commands or relax the sandbox."""
     found = [key for key in ("merge_gate", "security") if raw.get(key)]
     deployment = raw.get("deployment") or {}
-    if isinstance(deployment, dict) and deployment.get("database_url_env"):
-        found.append("deployment.database_url_env")
+    if isinstance(deployment, dict):
+        for key in ("database_url_env", "webhook_url", "webhook_secret_env"):
+            if deployment.get(key):
+                found.append(f"deployment.{key}")
     providers = raw.get("providers") or {}
     if isinstance(providers, dict):
         found += [
