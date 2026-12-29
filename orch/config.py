@@ -25,6 +25,8 @@ class DeploymentConfig(BaseModel):
     database_url_env: str = "ORCH_DATABASE_URL"
     webhook_url: str | None = None
     webhook_secret_env: str = "ORCH_WEBHOOK_SECRET"
+    prewarm_worktrees: bool = False
+    shared_cache_paths: list[str] = Field(default_factory=list)
 
 
 class ProviderConfig(BaseModel):
@@ -203,7 +205,7 @@ def sensitive_config_keys(raw: dict[str, Any]) -> list[str]:
     found = [key for key in ("merge_gate", "security") if raw.get(key)]
     deployment = raw.get("deployment") or {}
     if isinstance(deployment, dict):
-        for key in ("database_url_env", "webhook_url", "webhook_secret_env"):
+        for key in ("database_url_env", "webhook_url", "webhook_secret_env", "shared_cache_paths"):
             if deployment.get(key):
                 found.append(f"deployment.{key}")
     providers = raw.get("providers") or {}

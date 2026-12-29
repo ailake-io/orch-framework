@@ -437,6 +437,50 @@ class ControlPlaneWebServer:
                     events = parent.engine.blackboard.get_delta_events(after_id)
                     self._send_json(200, {"events": events})
                     return
+                if parsed.path == "/api/events/stream":
+                    qs = parse_qs(parsed.query)
+                    try:
+                        after_id = max(0, int((qs.get("after_id") or ["0"])[0]))
+                        max_events_raw = (qs.get("max_events") or [""])[0]
+                        max_events = max(1, min(1000, int(max_events_raw))) if max_events_raw else None
+                    except ValueError:
+                        self._send_json(400, {"error": "after_id/max_events must be integers"})
+                        return
+                    self.close_connection = True
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    last_id = after_id
+                    sent = 0
+                    try:
+                        while True:
+                            batch = parent.engine.blackboard.get_delta_events(last_id)
+                            if batch:
+                                for ev in batch:
+                                    last_id = max(last_id, int(ev.get("id", last_id)))
+                                    ev_type = str(ev.get("event_type", "event")).replace("\n", "")
+                                    chunk = (
+                                        f"id: {ev.get('id', 0)}\n"
+                                        f"event: {ev_type}\n"
+                                        f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                                    ).encode()
+                                    self.wfile.write(chunk)
+                                    self.wfile.flush()
+                                    sent += 1
+                                    if max_events is not None and sent >= max_events:
+                                        return
+                            else:
+                                self.wfile.write(b": keepalive\n\n")
+                                self.wfile.flush()
+                                if max_events is not None and sent >= max_events:
+                                    return
+                                threading.Event().wait(0.5)
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        return
+                    return
                 if parsed.path == "/api/history":
                     qs = parse_qs(parsed.query)
                     def _arg(name: str) -> str | None:

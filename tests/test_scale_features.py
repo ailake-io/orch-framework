@@ -349,3 +349,122 @@ def test_web_control_plane_api_security_actions_and_signed_webhook(tmp_path: Pat
     assert isinstance(body_bytes, bytes)
     assert received["sig"] == build_webhook_signature("top-secret-hmac-key", body_bytes)
     assert b"sk-ant-" not in body_bytes and b"[REDACTED:ANTHROPIC_KEY]" in body_bytes
+
+
+def test_telemetry_tracer_records_jsonl_spans_and_errors(tmp_path: Path) -> None:
+    from orch.telemetry import TelemetryTracer
+
+    trace_file = tmp_path / "spans.jsonl"
+    tracer = TelemetryTracer("orch-test", jsonl_path=trace_file)
+
+    with tracer.span("orch.agent_turn", {"agent_id": "backend", "tokens": 42}) as sp:
+        sp.set_attribute("cost_usd", 0.015)
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with tracer.span("orch.merge_gate", {"branch": "ai/backend"}):
+            raise RuntimeError("boom")
+
+    records = [json.loads(line) for line in trace_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(records) == 2
+    assert records[0]["name"] == "orch.agent_turn"
+    assert records[0]["status"] == "ok"
+    assert records[0]["attributes"]["cost_usd"] == 0.015
+    assert records[0]["duration_ms"] >= 0
+    assert records[1]["name"] == "orch.merge_gate"
+    assert records[1]["status"] == "error"
+    assert records[1]["error_type"] == "RuntimeError"
+
+
+def test_web_sse_stream_and_postgres_notify_hook(tmp_path: Path, monkeypatch) -> None:
+    from orch.storage import PostgresBlackboardStore
+
+    _init_git_repo(tmp_path)
+    monkeypatch.setenv("ORCH_COORDINATION_DB", str(tmp_path / "coordination.db"))
+    config = OrchConfig(
+        deployment=DeploymentConfig(db_path=".orch/state.db", mcp_port=0),
+        providers={"openrouter": ProviderConfig(auth="api_key", models={"balanced": "bal-m"})},
+        routing_policy=RoutingPolicy(roles={"architect_and_backend": RoleTarget(provider="openrouter")}),
+    )
+    engine = OrchestratorEngine(tmp_path, config)
+    engine.blackboard.publish_event(
+        agent_id="backend",
+        provider="openrouter",
+        model="bal-m",
+        event_type="contract_published",
+        payload={"summary": "sse test event"},
+    )
+    server = ControlPlaneWebServer(engine, host="127.0.0.1", port=0)
+    server.start_background()
+    try:
+        req = urllib.request.Request(
+            f"{server.url}/api/events/stream?after_id=0&max_events=1",
+            headers={"Authorization": f"Bearer {server.token}"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            assert resp.status == 200
+            assert "text/event-stream" in resp.headers.get("Content-Type", "")
+            stream_body = resp.read().decode("utf-8")
+        assert "event: contract_published" in stream_body
+        assert "sse test event" in stream_body
+    finally:
+        server.stop()
+
+    # Verify Postgres LISTEN/NOTIFY emitter sends compact metadata via pg_notify
+    calls: list[tuple[str, tuple[object, ...]]] = []
+
+    class FakeConn:
+        def execute(self, sql: str, params: tuple[object, ...] = ()):
+            calls.append((sql, params))
+
+    pg_store = object.__new__(PostgresBlackboardStore)
+    pg_store._emit_distributed_notification(FakeConn(), "blackboard_event", {"id": 7, "event_type": "turn_completed"})
+    assert len(calls) == 1
+    assert "pg_notify" in calls[0][0]
+    assert calls[0][1][0] == "orch_events"
+    payload = json.loads(str(calls[0][1][1]))
+    assert payload["kind"] == "blackboard_event" and payload["id"] == 7
+
+
+def test_worktree_prewarm_pool_shared_caches_and_safe_cleanup(tmp_path: Path) -> None:
+    from orch.worktree_manager import WorktreeManager
+
+    _init_git_repo(tmp_path)
+    (tmp_path / ".gitignore").write_text(".orch/\n.venv/\n", encoding="utf-8")
+    subprocess.run(["git", "add", ".gitignore"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "ignore venv"], cwd=tmp_path, check=True)
+    cache_dir = tmp_path / ".venv"
+    cache_dir.mkdir()
+    (cache_dir / "marker.txt").write_text("cached\n", encoding="utf-8")
+
+    for bad in ("../outside", ".git", ".env", ".ssh/keys"):
+        with pytest.raises(ValueError, match="Unsafe shared_cache_paths"):
+            WorktreeManager(tmp_path, shared_cache_paths=[bad])
+
+    mgr = WorktreeManager(tmp_path, require_merge_gate=False, shared_cache_paths=[".venv"])
+    prewarmed = asyncio.run(mgr.prewarm_pool(["backend", "frontend"]))
+    assert len(prewarmed) == 2
+    assert all(item["status"] == "ready" and item["latency_ms"] >= 0 for item in prewarmed)
+
+    wt_backend = tmp_path / ".orch" / "worktrees" / "backend"
+    linked_venv = wt_backend / ".venv"
+    assert linked_venv.is_symlink() and linked_venv.resolve() == cache_dir.resolve()
+
+    # Shared cache symlink must NOT make worktree dirty or get committed
+    dirty, _ = asyncio.run(mgr._worktree_has_user_changes(wt_backend))
+    assert dirty is False
+    (wt_backend / "work.py").write_text("X = 1\n", encoding="utf-8")
+    slot = SimpleNamespace(slot_id="backend", path=wt_backend, branch="ai/backend", assigned_agent="backend")
+    asyncio.run(mgr.commit_agent_changes(slot, "feat: work", "openrouter", "m", "m", "T-1"))
+    committed_files = subprocess.run(
+        ["git", "show", "--name-only", "--format=", "HEAD"], cwd=wt_backend, capture_output=True, text=True, check=True
+    ).stdout
+    assert "work.py" in committed_files and ".venv" not in committed_files
+
+    merged, _ = asyncio.run(mgr.merge_branch("ai/backend"))
+    assert merged is True
+    cleaned = asyncio.run(mgr.cleanup_worktrees(apply=True))
+    assert any("REMOVED backend" in line for line in cleaned)
+    assert any("REMOVED frontend" in line for line in cleaned)
+    # Original shared cache directory in repo root must remain untouched!
+    assert (cache_dir / "marker.txt").read_text(encoding="utf-8") == "cached\n"
+

@@ -166,6 +166,7 @@ def cmd_clean(repo_root: Path, apply: bool) -> None:
         merge_gate=cfg.merge_gate,
         require_merge_gate=cfg.security.require_merge_gate,
         blocked_commands=cfg.security.blocked_commands,
+        shared_cache_paths=cfg.deployment.shared_cache_paths,
     )
     try:
         results = asyncio.run(
@@ -188,6 +189,9 @@ def main() -> None:
 
     clean_p = sub.add_parser("clean", help="Inspect stale managed worktrees; use --apply to remove safe candidates")
     clean_p.add_argument("--apply", action="store_true", help="Remove only clean, merged, unlocked worktrees and branches")
+
+    prewarm_p = sub.add_parser("prewarm", help="Pre-create clean agent worktrees and link configured shared caches")
+    prewarm_p.add_argument("--roles", default=None, help="Optional comma-separated agent ids to prewarm")
 
     coordination_p = sub.add_parser("coordination", help="Run the shared worktree lease service")
     coordination_sub = coordination_p.add_subparsers(dest="coordination_command", required=True)
@@ -315,6 +319,7 @@ def main() -> None:
             except ValueError:
                 pg_url_set = False
             from orch.ast_compressor import RepoMapExtractor
+            from orch.telemetry import TelemetryTracer
 
             report["storage"] = {
                 "deployment_mode": cfg.deployment.mode,
@@ -323,12 +328,37 @@ def main() -> None:
                 "database_url_env": cfg.deployment.database_url_env,
                 "postgres_driver_installed": importlib.util.find_spec("psycopg") is not None,
                 "tree_sitter_installed": RepoMapExtractor.tree_sitter_available(),
+                "otel_installed": TelemetryTracer.otel_available(),
             }
         print(json.dumps(report, indent=2))
         return
 
     if args.command == "clean":
         cmd_clean(repo_root, apply=args.apply)
+        return
+
+    if args.command == "prewarm":
+        from orch.config import load_config
+        from orch.router import OrchestratorEngine
+
+        cfg = load_config(repo_root)
+        engine = OrchestratorEngine(repo_root=repo_root, config=cfg)
+        try:
+            agent_ids = (
+                [r.strip() for r in args.roles.split(",") if r.strip()]
+                if args.roles
+                else list(engine.agents.keys())
+            )
+            results = asyncio.run(
+                engine.wt_manager.prewarm_pool(
+                    agent_ids,
+                    mcp_url=engine.mcp.url,
+                    mcp_transport=cfg.deployment.mcp_transport,
+                )
+            )
+            print(json.dumps(results, indent=2, ensure_ascii=False))
+        finally:
+            engine.stop_services()
         return
 
     if args.command == "coordination" and args.coordination_command == "serve":
