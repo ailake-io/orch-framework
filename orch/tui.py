@@ -147,6 +147,9 @@ class OrchTUI(App):
                         f"[bold]{ts}[/bold] [{evt.get('provider')}/{evt.get('routed_model')}] "
                         f"([cyan]{agent}[/cyan]): {evt.get('summary')} (${evt.get('cost_usd', 0.0):.4f})"
                     )
+                elif etype == "agent_stream":
+                    payload = evt.get("payload") or {}
+                    bb.write(f"[dim]{ts} stream ({agent}): {payload.get('summary', '')}[/dim]")
                 else:
                     payload = evt.get("payload") or {}
                     detail = payload.get("error") or payload.get("summary") or payload or evt.get("file_path") or ""
@@ -190,27 +193,13 @@ class OrchTUI(App):
         if not node:
             bb.write(f"[red]Unknown agent '{agent_id}'[/red]")
             return
-        if node.status in {"WORKING", "QUEUED", "PAUSED", "ESCALATING"}:
-            bb.write(f"[red]Cannot run Merge Gate while {agent_id} is {node.status}[/red]")
-            return
         if not node.gate_failed:
             bb.write(f"[yellow]No failed Merge Gate to retry for {agent_id}[/yellow]")
             return
-
-        passed, detail = await self.engine.wt_manager.run_quality_checks(node.branch)
-        node.gate_failed = not passed
-        node.status = "MERGE_READY" if passed else "ERROR"
-        node.last_error = "" if passed else detail
-        event_type = "merge_gate_passed" if passed else "merge_gate_failed"
-        self.engine.store.publish_event(
-            agent_id=node.agent_id,
-            provider=node.provider,
-            model=node.model,
-            event_type=event_type,
-            payload={"summary": detail, **({"error": detail} if not passed else {})},
-        )
+        passed, detail = await self.engine.run_agent_gate(agent_id)
         color = "green" if passed else "red"
-        bb.write(f"[bold {color}]{event_type} for {node.branch}:[/bold {color}] {detail}")
+        label = "merge_gate_passed" if passed else "merge_gate_failed"
+        bb.write(f"[bold {color}]{label} for {node.branch}:[/bold {color}] {detail}")
         self._refresh_agents_table()
 
     async def on_input_submitted(self, event: Input.Submitted) -> None:

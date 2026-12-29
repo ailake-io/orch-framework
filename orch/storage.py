@@ -260,6 +260,12 @@ class BlackboardStore:
                     event_count INTEGER NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    applied_at REAL NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_bb_agent ON blackboard_events(agent_id);
                 CREATE INDEX IF NOT EXISTS idx_bb_ts ON blackboard_events(ts);
                 CREATE INDEX IF NOT EXISTS idx_hist_model ON model_history(provider, routed_model);
@@ -291,6 +297,19 @@ class BlackboardStore:
                 conn.executemany(
                     "UPDATE blackboard_events SET coordination_namespace=? WHERE id=?", migrated
                 )
+            now = time.time()
+            for version, name in ((1, "initial_schema"), (2, "coordination_namespace_columns")):
+                conn.execute(
+                    "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(version) DO NOTHING",
+                    (version, name, now),
+                )
+
+    def schema_version(self) -> int:
+        """Return the highest applied schema migration version."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT COALESCE(MAX(version), 0) AS version FROM schema_migrations").fetchone()
+        return int(row["version"]) if row else 0
 
     def _serialize_key(self, conn: Any, key: str) -> None:
         """Serialize multi-statement quota and lease checks where the backend needs it."""
@@ -953,6 +972,9 @@ class PostgresBlackboardStore(BlackboardStore):
             CREATE TABLE IF NOT EXISTS blackboard_namespace_counts (
                 namespace TEXT PRIMARY KEY, event_count BIGINT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at DOUBLE PRECISION NOT NULL
+            );
         """
         with self._connect() as conn:
             conn.execute("SELECT pg_advisory_lock(hashtextextended('orch-framework-schema', 0))")
@@ -983,6 +1005,13 @@ class PostgresBlackboardStore(BlackboardStore):
                     "WHERE coordination_namespace IS NULL AND position('|' in agent_id)>0 "
                     "AND split_part(agent_id, '|', 1) ~ '^(repo|workspace):'"
                 )
+                now = time.time()
+                for version, name in ((1, "initial_schema"), (2, "coordination_namespace_columns")):
+                    conn.execute(
+                        "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?) "
+                        "ON CONFLICT(version) DO NOTHING",
+                        (version, name, now),
+                    )
             finally:
                 conn.execute("SELECT pg_advisory_unlock(hashtextextended('orch-framework-schema', 0))")
 

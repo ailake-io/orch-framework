@@ -3,11 +3,80 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import importlib
 import json
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
+
+_JWKS_ALLOWED_ALGS = ("RS256", "ES256", "EdDSA")
+_JWKS_CLIENTS: dict[str, Any] = {}
+_JWKS_LOCK = threading.Lock()
+
+
+def _is_allowed_jwks_url(url: str) -> bool:
+    parsed = urlsplit(url)
+    if parsed.scheme == "https" and parsed.hostname:
+        return True
+    return parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "localhost", "::1"}
+
+
+def resolve_jwks_url() -> str | None:
+    url = os.getenv("ORCH_COORDINATION_JWKS_URL", "").strip()
+    if not url:
+        return None
+    if not _is_allowed_jwks_url(url):
+        raise ValueError("ORCH_COORDINATION_JWKS_URL must use https:// (or http:// on localhost)")
+    return url
+
+
+def verify_jwks_jwt(
+    token: str,
+    jwks_url: str,
+    *,
+    issuer: str | None = None,
+    audience: str | None = None,
+    jwks_client: Any | None = None,
+    jwt_module: Any | None = None,
+) -> dict[str, Any] | None:
+    """Verify an asymmetric RS256/ES256/EdDSA JWT against an OIDC JWKS endpoint (requires optional `orch-ai[oidc]`)."""
+    if not token or token.count(".") != 2 or not _is_allowed_jwks_url(jwks_url):
+        return None
+    try:
+        mod = jwt_module if jwt_module is not None else importlib.import_module("jwt")
+    except ImportError:
+        return None
+    try:
+        header = mod.get_unverified_header(token)
+    except Exception:
+        return None
+    if not isinstance(header, dict) or header.get("alg") not in _JWKS_ALLOWED_ALGS:
+        return None
+    try:
+        if jwks_client is None:
+            with _JWKS_LOCK:
+                jwks_client = _JWKS_CLIENTS.get(jwks_url)
+                if jwks_client is None:
+                    jwks_client = mod.PyJWKClient(jwks_url, cache_keys=True, lifespan=300)
+                    _JWKS_CLIENTS[jwks_url] = jwks_client
+        signing_key = jwks_client.get_signing_key_from_jwt(token)
+        decode_kwargs: dict[str, Any] = {
+            "algorithms": list(_JWKS_ALLOWED_ALGS),
+            "options": {"require": ["exp"]},
+        }
+        if issuer is not None:
+            decode_kwargs["issuer"] = issuer
+        if audience is not None:
+            decode_kwargs["audience"] = audience
+        else:
+            decode_kwargs["options"]["verify_aud"] = False
+        claims = mod.decode(token, signing_key.key, **decode_kwargs)
+        return claims if isinstance(claims, dict) else None
+    except Exception:
+        return None
 
 
 def _b64url_encode(data: bytes) -> str:

@@ -24,7 +24,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from orch.jwt_auth import resolve_jwt_secret, verify_hs256_jwt
+from orch.jwt_auth import resolve_jwks_url, resolve_jwt_secret, verify_hs256_jwt, verify_jwks_jwt
 from orch.security import sanitized_process_environment
 from orch.storage import (
     BlackboardStore,
@@ -361,6 +361,7 @@ def serve_coordination(
     acl_path = os.getenv("ORCH_COORDINATION_CLIENTS_FILE", "").strip()
     clients = _load_clients_file(Path(acl_path).expanduser()) if acl_path else []
     jwt_secret = resolve_jwt_secret()
+    jwks_url = resolve_jwks_url()
     jwt_issuer = os.getenv("ORCH_COORDINATION_JWT_ISSUER", "").strip() or None
     jwt_audience = os.getenv("ORCH_COORDINATION_JWT_AUDIENCE", "").strip() or None
     if bool(certfile) != bool(keyfile):
@@ -430,6 +431,7 @@ def serve_coordination(
                     token,
                     clients,
                     jwt_secret=jwt_secret,
+                    jwks_url=jwks_url,
                     jwt_issuer=jwt_issuer,
                     jwt_audience=jwt_audience,
                 )
@@ -450,6 +452,7 @@ def serve_coordination(
                 token,
                 clients,
                 jwt_secret=jwt_secret,
+                jwks_url=jwks_url,
                 jwt_issuer=jwt_issuer,
                 jwt_audience=jwt_audience,
             )
@@ -921,6 +924,7 @@ def _authenticate(
     clients: list[dict[str, Any]],
     *,
     jwt_secret: str | None = None,
+    jwks_url: str | None = None,
     jwt_issuer: str | None = None,
     jwt_audience: str | None = None,
 ) -> dict[str, Any] | None:
@@ -933,8 +937,10 @@ def _authenticate(
     for client in clients:
         if hmac.compare_digest(token_hash, client["token_sha256"]):
             return client
-    if jwt_secret and token.count(".") == 2:
-        claims = verify_hs256_jwt(token, jwt_secret, issuer=jwt_issuer, audience=jwt_audience)
+    if (jwt_secret or jwks_url) and token.count(".") == 2:
+        claims = verify_hs256_jwt(token, jwt_secret, issuer=jwt_issuer, audience=jwt_audience) if jwt_secret else None
+        if claims is None and jwks_url:
+            claims = verify_jwks_jwt(token, jwks_url, issuer=jwt_issuer, audience=jwt_audience)
         if claims is None:
             return None
         sub = claims.get("sub")

@@ -180,7 +180,10 @@ def cmd_clean(repo_root: Path, apply: bool) -> None:
 
 
 def main() -> None:
+    from orch import __version__
+
     parser = argparse.ArgumentParser(prog="orch", description="Multi-provider AI development orchestrator")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command")
 
     sub.add_parser("init", help="Initialize .orch/ and auto-detect CLI logins & API keys")
